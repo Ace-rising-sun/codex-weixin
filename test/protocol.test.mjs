@@ -116,18 +116,25 @@ test('send records exact server ids and keeps zero-code acceptance distinct from
   assert.doesNotMatch(JSON.stringify(submissions), /private|context|hello|accepted without/);
 });
 
-test('send failures remain durable and are submitted once', async () => {
-  for (const response of [{ errcode: -14 }, null]) {
+test('only explicit business errors are rejected; HTTP and transport failures stay unknown without retries', async () => {
+  const cases = [
+    { business: { errcode: -14 }, expected: 'rejected' },
+    { business: { ret: -1 }, expected: 'rejected' },
+    ...[400, 401, 408, 429, 500, 502, 504].map(httpStatus => ({ httpStatus, expected: 'unknown' })),
+    { expected: 'unknown' },
+  ];
+  for (const scenario of cases) {
     const submissions = [];
     let attempts = 0;
     const client = new Weixin({ token: 'private' }, async () => {
       attempts++;
-      if (!response) throw new Error('connection closed');
-      return Response.json(response);
+      if (scenario.business) return Response.json(scenario.business);
+      if (scenario.httpStatus) return new Response('upstream response unavailable', { status: scenario.httpStatus });
+      throw new Error('connection closed');
     }, async submission => { submissions.push(submission); });
     await assert.rejects(client.send('owner', 'context', 'test'));
     assert.equal(attempts, 1);
-    assert.equal(submissions.at(-1).status, response ? 'rejected' : 'unknown');
+    assert.equal(submissions.at(-1).status, scenario.expected, JSON.stringify(scenario));
     assert.ok(submissions.at(-1).finishedAt >= submissions[0].submittedAt);
   }
 });

@@ -16,8 +16,13 @@ test('ordinary receipts and results omit task ids while explicit task lookup rem
   const done = await f.until(s => !s.busy && s.tasks[0]?.delivery === 'sent');
   const texts = (await f.sent()).map(message => message.item_list[0].text_item.text);
   assert.deepEqual(texts, ['已接收，Codex 正在处理。', 'first answer\n\nsecond answer']);
-  assert.ok(done.tasks[0].taskId);
-  await f.command('/status ' + done.tasks[0].taskId, /结果已生成/);
+  await f.command('/tasks', /任务列表 1\/1/);
+  const list = (await f.sent()).map(message => message.item_list[0].text_item.text).find(text => text.startsWith('任务列表')) ;
+  const discovered = list.match(/\bT[0-9A-F]{8,64}\b/)[0];
+  assert.equal(discovered, done.tasks[0].taskId);
+  await f.command('/status ' + discovered, /结果已生成/);
+  await f.command('/result ' + discovered, /first answer/);
+  assert.equal((await f.calls()).filter(call => call.method === 'turn/start').length, 1);
 });
 
 test('full access applies to new, resumed and selected conversations on every turn', { timeout: 10000 }, async t => {
@@ -225,4 +230,32 @@ test('result delivery stays busy after model completion and guards logout and se
   await f.release();
   await f.until(s => !s.busy && s.tasks[0]?.delivery === 'sent');
   await f.command('/new', /已开始新会话/);
+});
+
+
+test('task discovery paginates retained tasks and excludes other accounts', { timeout: 10000 }, async t => {
+  const { accountKey } = await import('../runtime/tasks.mjs');
+  const key = accountKey({ owner: 'owner', bot: 'bot' });
+  const history = [];
+  const inbox = Array.from({ length: 12 }, (_, index) => ({ id: 'seed-' + index, taskId: 'T' + String(index + 1).padStart(8, '0'), accountKey: key, text: 'retained task ' + (index + 1), status: 'completed', delivery: 'sent', result: 'saved result', createdAt: index + 1, finishedAt: index + 2 }));
+  inbox.push({ id: 'foreign', taskId: 'TFFFFFFFF', accountKey: accountKey({ owner: 'other', bot: 'bot' }), text: 'foreign private task', status: 'completed', delivery: 'sent', result: 'hidden', createdAt: 20 });
+  const f = await fixture(t, { state: { accountKey: key, cursor: '', seen: [], inbox, outbox: [], history, thread: null } });
+  await f.command('/tasks', /任务列表 1\/2/);
+  const first = (await f.sent()).map(message => message.item_list[0].text_item.text).find(text => text.startsWith('任务列表'));
+  assert.match(first, /T00000012/); assert.match(first, /T00000003/);
+  assert.doesNotMatch(first, /T00000002|TFFFFFFFF|foreign private/);
+  await f.command('/tasks 2', /T00000001/);
+  await f.command('/tasks 0', /页码无效/);
+  await f.command('/tasks 3', /页码无效/);
+  await f.command('/tasks invalid', /页码无效/);
+  assert.equal((await f.calls()).length, 0);
+});
+
+test('empty task discovery remains a local command and is advertised by status/help', { timeout: 10000 }, async t => {
+  const f = await fixture(t);
+  await f.command('/tasks', /暂无任务记录/);
+  await f.command('/status', /任务编号与列表：\/tasks/);
+  await f.command('/help', /\/tasks \[页码\]/);
+  assert.equal((await f.calls()).length, 0);
+  assert.equal((await f.status()).tasks.length, 0);
 });

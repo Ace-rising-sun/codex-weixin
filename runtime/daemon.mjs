@@ -293,9 +293,19 @@ function taskSummary(task) {
 }
 async function controlMessage(job) {
   const text = job.text.trim();
-  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/memory 查看记忆命令\n/stop 停止当前任务\n/new 开始新会话\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
+  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/tasks [页码] 查看最近任务编号\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/memory 查看记忆命令\n/stop 停止当前任务\n/new 开始新会话\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
   const memoryCommand = parseMemoryCommand(text);
   if (memoryCommand) return memoryAction(memoryCommand, job);
+  const tasksCommand = text.match(/^\/tasks(?:\s+([\s\S]*))?$/);
+  if (tasksCommand) {
+    const tasks = ownedState().inbox.slice().reverse();
+    const page = tasksCommand[1] === undefined ? 1 : Number(tasksCommand[1]);
+    const pages = Math.max(1, Math.ceil(tasks.length / 10));
+    if (!Number.isSafeInteger(page) || page < 1 || page > pages) return `任务页码无效，可查看 1 到 ${pages} 页，例如 /tasks 1。`;
+    if (!tasks.length) return '暂无任务记录。直接发送任务后，可用 /tasks 查看编号与状态。';
+    const rows = tasks.slice((page - 1) * 10, page * 10).map(task => `${task.taskId} · ${taskState(task)}\n${[...(task.text || '媒体任务').replace(/\s+/g, ' ')].slice(0, 60).join('')}`);
+    return `任务列表 ${page}/${pages}\n\n${rows.join('\n\n')}\n\n/status 编号 查看进度\n/result 编号 取回结果` + (pages > 1 ? '\n翻页：/tasks 页码' : '');
+  }
   const detail = text.match(/^\/status\s+(\S+)$/);
   if (detail) { const task = findTask(state, accountKey(account), detail[1]); return task ? `${task.taskId} · ${taskSummary(task)}\n${(task.text || '媒体任务').slice(0,80)}` : '未找到该任务，或记录已过期。'; }
   const result = text.match(/^\/result\s+(\S+)(?:\s+(attachments|附件)(?:\s+(\d+|all|全部))?)?$/);
@@ -314,7 +324,7 @@ async function controlMessage(job) {
     }
     return `${task.taskId} · ${taskSummary(task)}\n${task.result}\n` + (task.outputs || []).map((output,index) => `附件 ${index + 1} ${output.name || output.kind}：${available[index]}；原状态 ${output.delivery}`).join('\n') + (available.length ? `\n重发附件：/result ${task.taskId} attachments [编号]` : '');
   }
-  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model}\n正在执行 ${current ? '是' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}`;
+  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model}\n正在执行 ${current ? '是' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}\n任务编号与列表：/tasks`;
   if (text === '/stop') return current ? interrupt() : delivery.busy() ? '当前没有执行中的任务，已生成的结果仍按顺序回传。' : '当前没有执行中的任务。';
   if (text === '/new') {
     if (busy()) return '请先等待执行和排队任务结束（包含结果回传），再开始新会话。/stop 只停止当前任务。';

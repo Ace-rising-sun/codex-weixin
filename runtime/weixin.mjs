@@ -33,7 +33,7 @@ export class Weixin {
     if (!response.ok) throw Object.assign(new Error(`微信接口 HTTP ${response.status}`), { code: response.status });
     const result = parseResponse(await response.text());
     const code = result.errcode || result.ret;
-    if (code) throw Object.assign(new Error(`微信接口返回错误 ${code}`), { code });
+    if (code) throw Object.assign(new Error(`微信接口返回错误 ${code}`), { code, apiRejected: true });
     return result;
   }
   qr() { return this.call('/ilink/bot/get_bot_qrcode?bot_type=3', { local_token_list: [] }, { origin: 'https://ilinkai.weixin.qq.com', authenticated: false }); }
@@ -65,7 +65,9 @@ export class Weixin {
       Object.assign(submission, { status: 'accepted', messageId, ret: result.ret, errcode: result.errcode });
       return result;
     } catch (error) {
-      submission.status = typeof error.code === 'number' ? 'rejected' : 'unknown';
+      // Only an explicit API business response proves rejection; HTTP/gateway
+      // errors can arrive after the upstream accepted the message.
+      submission.status = error.apiRejected === true ? 'rejected' : 'unknown';
       submission.errorCode = error.code || error.cause?.code || error.name;
       throw error;
     } finally {
