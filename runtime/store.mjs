@@ -18,7 +18,7 @@ export async function save(name, value) {
   await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
   await rename(temporary, file);
 }
-export const defaults = { workspace: homedir(), model: 'gpt-6.2-sol', effort: 'high', persona: '表达自然，先回答结果。清楚说明实际完成的工作与待确认事项。', timeoutMinutes: 0, sandbox: 'read-only', maxMediaMb: 20, memoryDirectory: join(home, 'memory'), memoryCapacity: 100 };
+export const defaults = { workspace: homedir(), model: 'gpt-6.2-sol', effort: 'high', persona: '表达自然，先回答结果。清楚说明实际完成的工作与待确认事项。', timeoutMinutes: 0, messageMode: 'immediate', sandbox: 'read-only', maxMediaMb: 20, memoryDirectory: join(home, 'memory'), memoryCapacity: 100, autoMemory: false };
 export async function validateSettings(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('设置格式无效');
   const result = { ...defaults, ...value };
@@ -26,9 +26,11 @@ export async function validateSettings(value) {
   if (typeof result.model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(result.model)) throw new Error('模型 ID 无效');
   if (!['low', 'medium', 'high', 'xhigh'].includes(result.effort)) throw new Error('推理强度无效');
   if (!Number.isInteger(result.timeoutMinutes) || result.timeoutMinutes < 0 || result.timeoutMinutes > 1440) throw new Error('执行时限应为 0 到 1440 分钟');
+  if (!['immediate', 'steer'].includes(result.messageMode)) throw new Error('消息处理方式无效');
   if (!['read-only', 'workspace-write', 'danger-full-access'].includes(result.sandbox)) throw new Error('执行权限无效');
   if (typeof result.persona !== 'string' || result.persona.length > 4000) throw new Error('人设最多 4000 字');
   if (!Number.isInteger(result.maxMediaMb) || result.maxMediaMb < 1 || result.maxMediaMb > 100) throw new Error('附件大小限制应为 1 到 100 MB');
+  if (typeof result.autoMemory !== 'boolean') throw new Error('自动整理记忆设置无效');
   result.memoryDirectory = memoryDirectory(result.memoryDirectory);
   if (!Number.isInteger(result.memoryCapacity) || result.memoryCapacity < 1 || result.memoryCapacity > 1000) throw new Error('记忆容量应为 1 到 1000 条');
   return Object.fromEntries(Object.keys(defaults).map(key => [key, result[key]]));

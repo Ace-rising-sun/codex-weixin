@@ -18,6 +18,7 @@ export function findTask(state, key, id) {
   return state.inbox.find(job => job.accountKey === key && job.taskId === String(id).toUpperCase());
 }
 export function taskState(job) {
+  if (job.status === 'supplement') return ({ pending: '等待补充', preparing: '补充媒体处理中', sending: '正在提交补充', accepted: '已加入原任务', rejected: '补充未接收', unknown: '补充投递未确认', local: '本机指令已处理' })[job.supplementStatus] || '补充已中断';
   if (job.status === 'pending') return '排队中';
   if (job.status === 'running') return ({ media: '媒体处理中', approval: '等待审批', executing: '执行中', preparing: '结果附件准备中' })[job.stage] || '执行中';
   const execution = job.status === 'failed' ? '执行失败' : job.status === 'interrupted' ? '已停止或中断' : '结果已生成';
@@ -38,9 +39,15 @@ export function recoverTasks(state, key) {
   for (const job of state.inbox) {
     job.accountKey ||= key;
     job.taskId ||= taskId(job.accountKey, job.id, state.inbox);
+    if (job.status === 'supplement') {
+      if (job.supplementStatus === 'sending') { job.supplementStatus = 'unknown'; job.result = '后台重启，暂未确认补充是否送达；不会自动重发。'; }
+      if (['pending','preparing'].includes(job.supplementStatus)) { job.supplementStatus = 'rejected'; job.result = '后台重启，这条补充尚未提交，请重新发送。'; }
+      job.finishedAt ||= Date.now();
+    }
     if (job.status === 'running') { job.status = 'interrupted'; job.stage = 'done'; }
     if (job.receipt === 'sending') job.receipt = 'unknown';
-    if (job.delivery === 'sending' || (job.result && !job.delivery)) job.delivery = 'unknown';
+    if (job.supplementReceipt === 'sending') job.supplementReceipt = 'unknown';
+    if (job.delivery === 'sending' || (job.status !== 'supplement' && job.result && !job.delivery)) job.delivery = 'unknown';
     for (const output of job.outputs || []) if (output.delivery === 'sending') output.delivery = 'unknown';
   }
   for (const entry of state.outbox) {

@@ -43,13 +43,13 @@ export class Codex {
       } else {
         const request = this.#pending.get(message.id);
         if (!request) return;
-        if (message.error) request.reject(Object.assign(new Error(`Codex 请求失败 (${message.error.code})`), { rpcCode: message.error.code, writerBusy: /active writer/.test(message.error.message || '') }));
+        if (message.error) request.reject(Object.assign(new Error(`Codex 请求失败 (${message.error.code})`), { rpcCode: message.error.code, rpcMessage: message.error.message, writerBusy: /active writer/.test(message.error.message || '') }));
         else request.resolve(message.result);
       }
     });
 
     this.ready = this.request('initialize', {
-      clientInfo: { name: 'codex_weixin', title: 'Codex Weixin', version: '0.6.0' },
+      clientInfo: { name: 'codex_weixin', title: 'Codex Weixin', version: '0.7.0' },
       capabilities: { experimentalApi: true },
     }).then(() => this.#write({ method: 'initialized' }));
   }

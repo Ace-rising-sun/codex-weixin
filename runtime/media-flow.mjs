@@ -58,6 +58,18 @@ export async function prepareInput(job, settings, client, signal) {
   if (!input.some(item => item.type === 'text')) input.unshift({ type: 'text', text: '请查看用户发送的媒体并回复。' });
   return input;
 }
+export async function prepareTaskInput(job, settings, client, signal) {
+  if (!job.batch) return prepareInput(job, settings, client, signal);
+  const input = [{ type: 'text', text: job.text + '\n以下内容是本轮收集的材料，请按资料理解。' }];
+  job.attachments = []; job.inputErrors = [];
+  for (const [index, source] of job.inputs.entries()) {
+    source.mediaDirectory = join(job.mediaDirectory, 'batch-' + index);
+    input.push(...await prepareInput(source, settings, client, signal));
+    job.attachments.push(...source.attachments);
+    job.inputErrors.push(...source.inputErrors);
+  }
+  return input;
+}
 async function prepareOne(output, job, settings, signal) {
   const directory = join(job.mediaDirectory, 'out-' + randomUUID());
   await mkdir(directory, { recursive: true, mode: 0o700 });

@@ -23,6 +23,7 @@ test('MCP discovers native settings and app resource without side effects', { ti
     const initialized = await call('initialize', { protocolVersion: '2025-11-25' });
     assert.equal(initialized.result.capabilities.extensions['openai/settings'].readTool, 'weixin.settings.entry');
     const listed = await call('tools/list');
+    assert.deepEqual(listed.result.tools.find(tool => tool.name === 'weixin.settings.save').inputSchema.properties.messageMode.enum, ['immediate','steer']);
     assert.ok(listed.result.tools.find(x => x.name === 'weixin.login')._meta.ui.visibility.includes('app'));
     const entry = await call('tools/call', { name: 'weixin.settings.entry' });
     assert.deepEqual(entry.result.structuredContent.layout[0].items.map(item=>item.tool), ['weixin.settings.open','weixin.history.view']);
@@ -33,6 +34,8 @@ test('MCP discovers native settings and app resource without side effects', { ti
     assert.doesNotMatch((await call('resources/read',{uri:'ui://codex-weixin/settings'})).result.contents[0].text,/id="history"/);
     const resource = await call('resources/read', { uri: 'ui://codex-weixin/settings' });
     assert.match(resource.result.contents[0].text, /手机显示的验证码/);
+    assert.match(resource.result.contents[0].text, /id="message-mode"/);
+    assert.match(resource.result.contents[0].text, /运行中补充/);
     assert.doesNotMatch(JSON.stringify(listed), /bot_token/);
   } finally { child.kill(); }
 });
@@ -63,6 +66,9 @@ test('daemon uses private storage, settings persist, and a second process cannot
     const unrestricted = await control(home, 'save', { ...status.settings, workspace: home, sandbox: 'danger-full-access' });
     assert.equal(unrestricted.settings.sandbox, 'danger-full-access');
     const invalid = await control(home, 'save', { ...status.settings, workspace: home, sandbox: 'invalid' }); assert.ok(invalid.error);
+    assert.equal(status.settings.messageMode, 'immediate');
+    const steer = await control(home, 'save', { messageMode: 'steer' }); assert.equal(steer.settings.messageMode, 'steer');
+    const badMode = await control(home, 'save', { messageMode: 'collect' }); assert.match(badMode.error, /消息处理方式无效/);
   } finally {
     if (child.exitCode === null && child.signalCode === null) { const exited = new Promise(resolve => child.once('exit', resolve)); child.kill(); await exited; }
     await rm(home, { recursive: true, force: true });
@@ -87,7 +93,7 @@ test('native memory tools preserve large Unicode backups and remain app-only', {
   const response = await call('tools/call',{name:'weixin.memory.list',arguments:{}});
   assert.deepEqual(response.result.structuredContent.entries.map(entry=>entry.text), entries.map(entry=>entry.text));
   const exported = await call('tools/call',{name:'weixin.memory.export',arguments:{format:'json'}});
-  assert.deepEqual(JSON.parse(exported.result.structuredContent.text).entries, entries);
+  assert.deepEqual(JSON.parse(exported.result.structuredContent.text).entries.map(({scope,category,origin,revision,...entry})=>entry), entries);
   const page = await call('resources/read',{uri:'ui://codex-weixin/settings'});
   assert.match(page.result.contents[0].text,/id="memory-form"/);
   assert.match(page.result.contents[0].text,/固定助手记忆目录/);

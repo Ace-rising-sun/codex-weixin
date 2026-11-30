@@ -20,7 +20,7 @@ test('memory writes are serial, durable, idempotent and account isolated', async
   const document = await memory.read(key);
   assert.deepEqual(document.entries.map(entry => entry.id), ['M0001','M0002']);
   assert.equal(document.entries[0].source, 'explicit text');
-  assert.equal(document.version, 1);
+  assert.equal(document.version, 2);
   assert.equal((await new MemoryStore(memory.directory).read(key)).entries.length, 2);
   const other = accountKey({ owner: 'other-owner', bot: 'fixture-bot' });
   assert.equal((await memory.read(other)).entries.length, 0);
