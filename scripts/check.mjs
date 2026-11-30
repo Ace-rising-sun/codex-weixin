@@ -1,4 +1,5 @@
 import { checkPrivacy } from './privacy.mjs';
+import { appHtml } from '../runtime/app-view.mjs';
 import { readdir, readFile } from "node:fs/promises";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -34,7 +35,7 @@ if (
 )
   throw Error("源码 MCP 配置必须可移植");
 for (const file of ["runtime/settings.html", "runtime/history.html", "runtime/tasks.html"]) {
-  const html = await readFile(join(root, file), "utf8");
+  const html = await appHtml(file.split('/').at(-1).replace('.html', ''));
   for (const script of html.matchAll(/<script>([\s\S]*?)<\/script>/g))
     new (await import("node:vm")).Script(script[1]);
 }
