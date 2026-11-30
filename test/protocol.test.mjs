@@ -121,6 +121,8 @@ test('only explicit business errors are rejected; HTTP and transport failures st
     { business: { errcode: -14 }, expected: 'rejected' },
     { business: { ret: -1 }, expected: 'rejected' },
     ...[400, 401, 408, 429, 500, 502, 504].map(httpStatus => ({ httpStatus, expected: 'unknown' })),
+    { error: new DOMException('request timed out', 'TimeoutError'), expected: 'unknown' },
+    { error: new DOMException('request aborted', 'AbortError'), expected: 'unknown' },
     { expected: 'unknown' },
   ];
   for (const scenario of cases) {
@@ -130,7 +132,7 @@ test('only explicit business errors are rejected; HTTP and transport failures st
       attempts++;
       if (scenario.business) return Response.json(scenario.business);
       if (scenario.httpStatus) return new Response('upstream response unavailable', { status: scenario.httpStatus });
-      throw new Error('connection closed');
+      throw scenario.error || new Error('connection closed');
     }, async submission => { submissions.push(submission); });
     await assert.rejects(client.send('owner', 'context', 'test'));
     assert.equal(attempts, 1);
