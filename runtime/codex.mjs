@@ -5,6 +5,7 @@ export class Codex {
   #child;
   #pending = new Map();
   #nextId = 1;
+  #closed;
 
   constructor({ executable, directory, onEvent, onExit }) {
     const childEnv = { ...process.env };
@@ -19,6 +20,7 @@ export class Codex {
       stdio: ['pipe', 'pipe', 'ignore'],
     });
     this.#child = child;
+    this.#closed = new Promise(resolve => child.once('close', resolve));
 
     const fail = () => {
       if (!this.#child) return;
@@ -88,6 +90,10 @@ export class Codex {
   }
 
   close() {
-    this.#child?.kill();
+    const child = this.#child;
+    if (!child) return this.#closed;
+    child.kill();
+    const timer = setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }, 2000);
+    return this.#closed.finally(() => clearTimeout(timer));
   }
 }

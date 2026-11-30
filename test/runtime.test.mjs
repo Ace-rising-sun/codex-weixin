@@ -100,3 +100,16 @@ test('native memory tools preserve large Unicode backups and remain app-only', {
   await f.command('/memory list --page 2',/第 2\/10 页/);
   assert.equal((await f.calls()).length,0);
 });
+
+
+test('Codex close waits for child and stdio release before workspace cleanup', {timeout:10000},async t=>{
+ const {Codex}=await import('../runtime/codex.mjs');
+ const directory=await mkdtemp(join(tmpdir(),'wx-codex-close-'));const marker=join(directory,'closed');
+ const executable=join(directory,'codex.cjs');
+ await writeFile(executable,`const fs=require('node:fs');const {createInterface}=require('node:readline');process.on('SIGTERM',()=>setTimeout(()=>{fs.writeFileSync(${JSON.stringify(marker)},'closed');process.exit(0);},100));createInterface({input:process.stdin}).on('line',line=>{const m=JSON.parse(line);if(m.id!==undefined)console.log(JSON.stringify({id:m.id,result:{}}));});`);
+ const app=new Codex({executable,directory,onEvent(){},onExit(){}});
+ t.after(async()=>{await app.close();await rm(directory,{recursive:true,force:true,maxRetries:10,retryDelay:50});});
+ await app.ready;await app.close();
+ if(!isWindows)assert.equal(await readFile(marker,'utf8'),'closed');
+ await rm(directory,{recursive:true});
+});

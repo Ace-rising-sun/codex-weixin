@@ -660,7 +660,7 @@ async function action(name, body) {
     if (next.memoryDirectory !== settings.memoryDirectory) await memory.migrate(next.memoryDirectory);
     await save('settings', next);
     memory.directory = next.memoryDirectory; memory.capacity = next.memoryCapacity;
-    if (settings.workspace !== next.workspace || settings.sandbox !== next.sandbox) { app?.close(); app = null; loadedThread = null; }
+    if (settings.workspace !== next.workspace || settings.sandbox !== next.sandbox) { const previous = app; app = null; loadedThread = null; await previous?.close(); }
     if (settings.workspace !== next.workspace) { state.thread = null; delete state.collection; await persist(); }
     settings = next; memoryWorker.kick(); return publicStatus();
   }
@@ -675,7 +675,7 @@ async function action(name, body) {
     await rm(home + '/account.json', { force: true }); account = null;
     state.outbox = []; state.memoryJobs = []; state.accountKey = null; delete state.memoryConfirmation; delete state.collection;
     state.cursor = ''; state.thread = null; state.inbox = []; state.seen = []; delete state.replyContext; delete state.sessionChoices; await persist();
-    app?.close(); app = null; loadedThread = null; return publicStatus();
+    const previous = app; app = null; loadedThread = null; await previous?.close(); return publicStatus();
   }
   throw new Error('不支持的操作');
 }
@@ -716,7 +716,7 @@ server.listen(socket, async () => { if (!isWindows) await chmod(socket, 0o600); 
 async function shutdown() {
   if (closing) return; closing = true;
   await memoryWorker.cancel();
-  polling?.abort(); session?.controller.abort(); current?.controller.abort(); delivery.abort(); complete('interrupted'); await persist().catch(() => {}); disposeAudio(); app?.close();
+  polling?.abort(); session?.controller.abort(); current?.controller.abort(); delivery.abort(); complete('interrupted'); await persist().catch(() => {}); disposeAudio(); await app?.close();
   server.close(); await writing.catch(() => {}); if (!isWindows) await rm(socket, { force: true }); await lock.close(); await rm(home + '/daemon.lock', { force: true }); process.exit(0);
 }
 process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);

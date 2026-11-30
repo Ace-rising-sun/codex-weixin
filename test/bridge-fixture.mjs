@@ -152,7 +152,7 @@ globalThis.fetch = async (url, request) => {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = new Promise(resolve => child.once('exit', resolve)); child.kill(); await exited;
     }
-    await rm(home, { recursive: true, force: true });
+    await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
   const lines = async file => (await readFile(file, 'utf8')).split('\n').slice(0, -1).filter(Boolean).map(JSON.parse);
   const status = () => testControl(home, 'status');

@@ -89,6 +89,7 @@ test('collected text, voice and files persist, stay data, and only clear after s
   assert.deepEqual((await f.status()).collection, { messages: 3, attachments: 2 });
   await f.command('/new', /请先用 \/analyze/);
   await f.command('/use 1', /请先用 \/analyze/);
+  await f.until(s => !s.busy);
   const cwd = join(f.home, 'other'); await mkdir(cwd);
   assert.match((await testControl(f.home, 'save', { workspace: cwd })).error, /暂存材料/);
   assert.match((await testControl(f.home, 'logout')).error, /暂存材料/);
