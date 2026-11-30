@@ -58,11 +58,11 @@ test('crash recovery never reruns completed turns or automatically repeats an am
   const f = await fixture(t, { holdResult: true, distinctAnswers: true });
   await f.push('first'); await f.until(s => s.tasks[0]?.delivery === 'sending');
   await f.push('second');
-  const before = await f.until(async s => {
-    const saved = await f.disk();
-    return s.tasks.length === 2 && s.tasks.every(job => job.status === 'completed') &&
-      saved.outbox.length === 2 && saved.inbox.every(job => job.status === 'completed');
-  });
+  await f.until(s => s.tasks.length === 2 && s.tasks.every(job => job.status === 'completed'));
+  // The command and its send record are persisted before fetch sees the reply.
+  // This gives a durable barrier without locking state.json against Windows rename.
+  await f.command('/ping', /微信已连接/);
+  const before = await f.status();
   const ids = before.tasks.map(job => job.taskId);
   const submitting = before.outgoingMessages.find(message => message.status === 'sending');
   assert.ok(submitting);
