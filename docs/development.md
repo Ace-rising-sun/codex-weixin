@@ -1,6 +1,6 @@
 # 开发说明
 
-`runtime/weixin.mjs` 负责微信消息，`media.mjs` 处理加解密与上传下载，`media-flow.mjs` 连接媒体和 Agent，`daemon.mjs` 管理队列与 Codex。`outbox.mjs` 负责持久化后逐条回传，`tasks.mjs` 管理账号标识、短编号、状态与重启恢复，`memory.mjs` 管理手动与受控自动记忆，`memory-worker.mjs` 负责低优先级持久队列，`memory-extractor.mjs` 负责隔离的临时 Codex 结构化提炼。`platform.mjs` 和 `service.mjs` 管理系统差异。`settings.mjs` 提供 MCP 设置与历史入口。
+`runtime/weixin.mjs` 负责微信消息，`media.mjs` 处理加解密与上传下载，`media-flow.mjs` 连接媒体和 Agent，`daemon.mjs` 管理队列与 Codex。`outbox.mjs` 负责持久化后逐条回传，`tasks.mjs` 管理账号标识、短编号、状态与重启恢复，`memory.mjs` 管理手动与受控自动记忆，`memory-worker.mjs` 负责低优先级持久队列，`memory-extractor.mjs` 负责隔离的临时 Codex 结构化提炼。`platform.mjs` 和 `service.mjs` 管理系统差异。`settings.mjs` 提供设置、任务记录与历史三个 MCP App 入口。
 
 本机凭证与任务数据使用 `CODEX_WEIXIN_HOME` 指定的私有目录。测试在隔离目录运行，禁止以真实账号数据作为 fixture。`CODEX_WEIXIN_CODEX` 可指定 CLI，`CODEX_WEIXIN_FFMPEG` 可指定已有 FFmpeg。
 
@@ -38,3 +38,9 @@ WEIXIN_VOICE: {"text":"这是要朗读的内容"}
 v1→v2 在内存中规范化；首次写入前保留不可覆盖的旧格式备份。v2 恢复按手动条目合并，旧操作幂等记录保留，建议与撤销记录不从备份恢复。自动变更撤销以条目 revision 校验；用户手动修改、删除清理其撤销正文和相关建议。备份、旧聊天与任务审计不因删除当前条目而修改。
 
 临时 Codex exec 忽略用户配置，仅白名单复用模型连接、认证环境与系统启动变量；禁用任务工具、项目文档、插件、MCP、网页、Hooks、宿主记忆。Codex 必需的 code-mode host 基础设施保留，异常工具事件会使本次提炼失败。检测事件不等于事前隔离证明，发布仍需真实 CLI 参数与合成输入验证。模型连接不支持带查询参数的 URL；失败只影响后台学习。
+
+## 0.7.1 界面边界
+
+设置使用轻量 settingsStatus，只读轮询不返回任务正文或会话历史；旧 status 接口保留兼容。独立 tasks/task 端点按当前绑定账号筛选，列表每页最多20条，只返回标题与状态元数据，详情在展开时读取。异步附件检查后重新核对绑定账号。
+
+设置各大项默认使用原生 details 折叠；表单更改集中保存，后台更新不覆盖未保存输入。任务列表按编号复用节点，刷新保留展开和结果；搜索请求使用版本号排除乱序响应，关闭页面停止轮询。诊断与文件路径放在二级项。
