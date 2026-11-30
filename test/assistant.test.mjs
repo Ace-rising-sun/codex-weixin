@@ -143,7 +143,7 @@ test('memory backup attachment restore and settings migration work without trust
   await f.until(finished);
   const exported = (await f.disk()).inbox[0].outputs[0];
   const backup = await readFile(exported.path,'utf8');
-  assert.equal(JSON.parse(backup).version,1);
+  assert.equal(JSON.parse(backup).version,2);
   await f.command('/forget M0001', /已删除/);
   const item = await backupItem(f,backup);
   await f.push('',{raw:withFile('restore','/memory restore',item)});

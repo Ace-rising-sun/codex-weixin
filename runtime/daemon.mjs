@@ -4,14 +4,15 @@ import { randomInt, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import QRCode from 'qrcode';
 import { listHistory } from './history.mjs';
-import { prepareInput, prepareOutput, newMediaDirectory, deliveryInstructions } from './media-flow.mjs';
+import { prepareInput, prepareTaskInput, prepareOutput, newMediaDirectory, deliveryInstructions } from './media-flow.mjs';
 import { disposeAudio } from './audio-video.mjs';
 import { Codex } from './codex.mjs';
 import { home, socket, read, save, defaults, validateSettings, isWindows, controlKey } from './store.mjs';
 import { Weixin, incoming, trustedOrigin } from './weixin.mjs';
 import { Outbox, queueResult } from './outbox.mjs';
 import { accountKey, taskId, findTask, taskState, recoverTasks, attachmentState } from './tasks.mjs';
-import { MemoryStore, selectMemory, memoryPrompt, parseMemoryCommand, exportMemory, memoryHelp } from './memory.mjs';
+import { MemoryWorker } from './memory-worker.mjs';
+import { MemoryStore, workspaceKey, selectMemory, memoryPrompt, parseMemoryCommand, exportMemory, memoryHelp } from './memory.mjs';
 
 process.umask(0o077);
 await mkdir(home, { recursive: true, mode: 0o700 });
@@ -21,8 +22,9 @@ delete settings.voiceDelivery;
 let account = await read('account', null);
 let state = await read('state', { cursor: '', inbox: [], seen: [], history: [], thread: null });
 const bindingKey = accountKey(account);
-if (state.accountKey && state.accountKey !== bindingKey) state = { accountKey: bindingKey, cursor: '', inbox: [], outbox: [], seen: [], history: state.history, thread: null };
+if (state.accountKey && state.accountKey !== bindingKey) state = { accountKey: bindingKey, cursor: '', inbox: [], outbox: [], memoryJobs: [], seen: [], history: state.history, thread: null };
 state.accountKey = bindingKey;
+if (state.collection?.accountKey !== bindingKey) delete state.collection;
 recoverTasks(state, bindingKey);
 for (const submission of state.outgoingMessages || []) {
   if (submission.status === 'sending') { submission.status = 'unknown'; submission.errorCode = 'Interrupted'; }
@@ -44,6 +46,9 @@ let closing = false;
 let mutation = Promise.resolve();
 let mutating = false;
 const receipts = new Map();
+const supplements = new Map();
+const maxCollectedMessages = 12;
+const maxAttachments = 4;
 const diagnostics = { received: 0, duplicates: 0, ignored: 0, missingContext: 0, invalidId: 0, lastPollAt: null, lastReceivedAt: null };
 const approvalMethods = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval']);
 function log(message) { console.error(new Date().toISOString(), message); }
@@ -62,36 +67,52 @@ function createClient(binding) {
 }
 function safeError(error) { return error.memoryFailure ? error.message : error.mediaFailure ? error.message : error.writerBusy ? '该 Codex 会话正由桌面端占用，请释放后重发，或发送 /new 开始新会话。' : error.code ? `微信接口错误 ${error.code}` : error.message?.startsWith('Codex') ? error.message : '操作失败，请在设置里查看连接状态。'; }
 async function deliver(job, text, options) { await client.send(job.sender, state.replyContext || job.context, text, options); }
-function notify(job, text) {
+function notify(job, text, field = 'receipt') {
   // Receipt I/O must not hold the receive/mutation lane or delay model execution.
-  const pending = deliver(job, text, { timeout: 8000 }).then(() => {
-    job.receipt = 'sent';
+  const pending = Promise.resolve(receipts.get(job.id)).then(() => deliver(job, text, { timeout: 8000 })).then(() => {
+    job[field] = 'sent';
   }, error => {
-    job.receipt = 'unknown';
+    job[field] = 'unknown';
     lastError = '接收回执投递未确认，任务仍会继续；可在插件任务记录中查看。';
     log('接收回执：' + safeError(error));
   }).then(persist).catch(() => {
     lastError = '本机状态保存失败，消息处理已暂停。'; polling?.abort(); log(lastError);
-  }).finally(() => { receipts.delete(job.id); });
+  }).finally(() => { if (receipts.get(job.id) === pending) receipts.delete(job.id); });
+  job[field] = 'sending';
   receipts.set(job.id, pending);
+  return pending;
 }
-function busy(includeReceipts = false) { return worker || (includeReceipts && receipts.size > 0) || delivery.busy() || state.inbox.some(job => job.status === 'pending'); }
+function busy(includeReceipts = false) { return worker || supplements.size > 0 || (includeReceipts && receipts.size > 0) || delivery.busy() || state.inbox.some(job => job.status === 'pending'); }
 function mutate(action) {
   const pending = mutation.then(async () => { mutating = true; try { return await action(); } finally { mutating = false; } });
   mutation = pending.catch(() => {}); return pending;
 }
 function ownedState() { const key = accountKey(account); return { ...state, history: state.history.filter(entry => entry.accountKey === key), inbox: state.inbox.filter(job => job.accountKey === key) }; }
 const delivery = new Outbox({ state: () => state, client: () => client, key: () => accountKey(account), context: job => state.replyContext || job.context, persist, receipt: id => receipts.get(id), onError: message => { lastError = message; log(message); } });
+function currentScope() { return workspaceKey(current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace); }
+const memoryWorker = new MemoryWorker({ state: () => state, persist, store: memory, settings: () => settings, accountKey: () => accountKey(account), foreground: () => busy(true) || closing || mutating, executable: () => process.env.CODEX_WEIXIN_CODEX, connection: async () => { const response = await (await ensureApp()).request('config/read', {includeLayers:false}, 2000); if(!response.config)throw new Error('无法读取 Codex 连接配置');return response.config; } });
+function learningSource(job) {
+  if (job.batch || job.localOperation || job.memoryOperation) return null;
+  const voice = !job.text.trim() && job.media?.length === 1 && job.media[0].type === 3 ? job.attachments?.find(item => item.kind === 'voice')?.transcript : null;
+  const text = job.text.trim() || voice;
+  return text ? { id: job.id, text, kind: voice ? 'voice' : 'text', taskId: job.taskId, receivedAt: job.createdAt } : null;
+}
+async function queueLearning(job) {
+  const sources = [job, ...state.inbox.filter(item => item.status === 'supplement' && item.supplementStatus === 'accepted' && item.parentTaskId === job.taskId)].map(learningSource).filter(Boolean);
+  await memoryWorker.enqueue(job, sources, job.memoryScope, job.memoryRevision);
+}
 function retainJobs() {
   const keep = new Set(state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).map(entry => entry.taskId));
-  const active = state.inbox.filter(job => ['pending','running'].includes(job.status) || keep.has(job.taskId));
+  const active = state.inbox.filter(job => ['pending','running'].includes(job.status) || supplements.has(job.id) || keep.has(job.taskId));
   const recent = state.inbox.filter(job => !active.includes(job) && (!job.finishedAt || job.finishedAt > Date.now() - 7 * 86400000)).slice(-200);
   state.inbox = [...active, ...recent].sort((a, b) => a.createdAt - b.createdAt);
   state.outbox = [...state.outbox.filter(entry => ['pending','sending'].includes(entry.status)), ...state.outbox.filter(entry => !['pending','sending'].includes(entry.status)).slice(-1000)];
 }
 async function memoryAction(operation, job, fromVoice = false) {
   const key = accountKey(account);
-  if (fromVoice && ['add','update','delete','restore','confirm'].includes(operation.action)) {
+  if (['add','update','delete','restore','confirm','accept','dismiss','undo'].includes(operation.action)) await memoryWorker.cancel();
+  if (operation.scope === 'workspace') operation = { ...operation, scope: currentScope() };
+  if (fromVoice && ['add','update','delete','restore','confirm','accept','dismiss','undo'].includes(operation.action)) {
     if (operation.action === 'confirm') return '记忆改动请用本人文字确认：/memory confirm 确认码';
     const code = String(randomInt(100000, 1000000));
     state.memoryConfirmation = { code, operation, accountKey: key, messageId: job.id, expiresAt: Date.now() + 5 * 60000 };
@@ -103,7 +124,8 @@ async function memoryAction(operation, job, fromVoice = false) {
   if (operation.action === 'confirm') {
     const pending = state.memoryConfirmation;
     if (!pending || pending.accountKey !== key || pending.code !== operation.code || pending.expiresAt < Date.now()) return '记忆确认码无效或已过期。';
-    const result = await memory.change(key, 'weixin:' + pending.messageId, { ...pending.operation, ...(pending.operation.action === 'add' ? { source: '本人语音，已文字确认' } : {}) });
+    if (pending.operation.scope?.startsWith('workspace:') && pending.operation.scope !== currentScope()) return '工作区已切换，请切回原工作区再确认记忆。';
+    const result = await memory.change(key, 'weixin:' + pending.messageId, { ...pending.operation, contextScope: currentScope(), ...(pending.operation.action === 'add' ? { source: '本人语音，已文字确认' } : {}) });
     delete state.memoryConfirmation; return result.message;
   }
   if (operation.action === 'used') {
@@ -113,6 +135,10 @@ async function memoryAction(operation, job, fromVoice = false) {
     if (!Array.isArray(task.memoryUsed)) return `任务 ${task.taskId} 尚无精选记录（仍在处理输入或不执行 Codex）。`;
     return `任务 ${task.taskId} 使用 ${task.memoryUsed?.length || 0} 条记忆：\n` + (task.memoryUsed || []).map(entry => `${entry.id} ${entry.text}`).join('\n');
   }
+  if (['suggestions','changes'].includes(operation.action)) {
+    const document = await memory.read(key);
+    return operation.action === 'suggestions' ? '待确认建议：\n' + document.suggestions.filter(item => item.expiresAt > Date.now()).map(item => `${item.id} ${item.operation.text}\n/memory accept ${item.id} 或 /memory dismiss ${item.id}`).join('\n') : '可撤销的自动变更：\n' + document.changes.map(item => `${item.id} → ${item.entryId}，/memory undo ${item.id}`).join('\n');
+  }
   if (operation.action === 'list' || operation.action === 'export') {
     const document = await memory.read(key);
     if (operation.action === 'list') {
@@ -120,7 +146,7 @@ async function memoryAction(operation, job, fromVoice = false) {
       const paging = input.match(/^--page\s+(\d+)(?:\s+([\s\S]*))?$/);
       const page = paging ? Number(paging[1]) : 1;
       const query = (paging ? paging[2] || '' : input).toLocaleLowerCase();
-      const entries = document.entries.filter(entry => `${entry.id} ${entry.text} ${entry.tags.join(' ')}`.toLocaleLowerCase().includes(query));
+      const entries = document.entries.filter(entry => (entry.scope === 'global' || entry.scope === currentScope()) && `${entry.id} ${entry.text} ${entry.tags.join(' ')}`.toLocaleLowerCase().includes(query));
       const pages = Math.max(1, Math.ceil(entries.length / 10));
       if (!Number.isSafeInteger(page) || page < 1 || page > pages) return `记忆页码无效，可查看 1 到 ${pages} 页。`;
       return `记忆 ${document.entries.length}/${memory.capacity} 条，匹配 ${entries.length} 条，第 ${page}/${pages} 页\n` + entries.slice((page-1)*10,page*10).map(entry => `${entry.id} [${entry.mode}] ${entry.text}${entry.tags.length ? ' #' + entry.tags.join(' #') : ''}`).join('\n') + (pages > 1 ? '\n翻页：/memory list --page 页码，可在后面加关键词。' : '');
@@ -134,10 +160,10 @@ async function memoryAction(operation, job, fromVoice = false) {
     return '微信助手记忆备份已准备。';
   }
   if (operation.action === 'restore' && !operation.document) return '请在 /memory restore 同一条消息附上 JSON 备份文件，或在插件设置恢复。';
-  return (await memory.change(key, 'weixin:' + job.id, { ...operation, ...(operation.action === 'add' ? { source: '本人微信文字' } : {}) })).message;
+  return (await memory.change(key, 'weixin:' + job.id, { ...operation, contextScope: currentScope(), ...(operation.action === 'add' ? { source: '本人微信文字' } : {}) })).message;
 }
 
-function complete(status) { if (!current || current.settled) return; current.settled = true; clearTimeout(current.timer); clearTimeout(current.approval?.timer); current.resolve(status); }
+function complete(status) { if (!current || current.settled) return; current.settled = true; current.ready.resolve(null); clearTimeout(current.timer); clearTimeout(current.approval?.timer); current.resolve(status); }
 function decline(pending) {
   if (pending.method === 'item/permissions/requestApproval') app.respond(pending.id, { permissions: {}, scope: 'turn' });
   else app.respond(pending.id, { decision: 'decline' });
@@ -168,6 +194,7 @@ function events(event) {
 function started(id, run = current) {
   if (run !== current || !run || run.turnId || run.settled) return;
   run.turnId = id; run.job.stage = 'executing';
+  run.ready.resolve(id);
   if (run.settings.timeoutMinutes) run.timer = setTimeout(() => void interrupt('达到执行时限，已请求停止。').catch(error => { lastError = safeError(error); log(lastError); }), run.settings.timeoutMinutes * 60000);
   if (run.stopRequested) void interrupt().catch(error => { lastError = safeError(error); log(lastError); });
 }
@@ -192,15 +219,16 @@ async function execute(job) {
   const selected = ownedState().history.find(entry => entry.id === state.thread);
   const snapshot = { ...settings, workspace: selected?.workspace || settings.workspace };
   const done = Promise.withResolvers();
-  const run = { job, settings: snapshot, resolve: done.resolve, answers: new Map(), settled: false, controller: new AbortController() };
+  const run = { job, settings: snapshot, resolve: done.resolve, ready: Promise.withResolvers(), followUps: Promise.resolve(), answers: new Map(), settled: false, controller: new AbortController() };
   current = run;
   try {
     let memorySnapshot;
     try { memorySnapshot = await memory.read(job.accountKey); } catch (error) { job.memoryError = safeError(error); }
+    job.memoryRevision = memorySnapshot?.revision; job.memoryScope = workspaceKey(snapshot.workspace);
     job.stage = 'media';
     job.mediaDirectory ||= newMediaDirectory();
     await persist();
-    const input = await prepareInput(job, snapshot, client, run.controller.signal);
+    const input = job.preparedInput || await prepareTaskInput(job, snapshot, client, run.controller.signal);
     await persist();
     run.controller.signal.throwIfAborted();
     if (job.memoryOperation?.action === 'restore') {
@@ -211,14 +239,15 @@ async function execute(job) {
       const text = await mutate(() => memoryAction({ action: 'restore', document }, job));
       return { status: 'completed', text };
     }
-    const voiceText = !job.text.trim() && job.media?.length === 1 ? job.attachments.find(item => item.kind === 'voice')?.transcript : null;
+    const voiceText = !job.batch && !job.text.trim() && job.media?.length === 1 ? job.attachments.find(item => item.kind === 'voice')?.transcript : null;
     const operation = voiceText ? parseMemoryCommand(voiceText) : null;
-    if (operation) return { status: 'completed', text: await mutate(() => memoryAction(operation, job, true)) };
+    if (operation) { job.memoryOperation = operation; return { status: 'completed', text: await mutate(() => memoryAction(operation, job, true)) }; }
     const query = [job.text, ...job.attachments.filter(item => item.kind === 'voice').map(item => item.transcript || '')].join('\n');
-    const selectedMemory = memorySnapshot ? selectMemory(memorySnapshot, query) : { entries: [], characters: 0 };
+    const selectedMemory = memorySnapshot ? selectMemory(memorySnapshot, query, job.memoryScope) : { entries: [], characters: 0 };
     job.memoryUsed = selectedMemory.entries; job.memoryCharacters = selectedMemory.characters; job.stage = 'executing';
     await persist();
     const codex = await ensureApp();
+    run.codex = codex;
     const approvalPolicy = snapshot.sandbox === 'danger-full-access' ? 'never' : 'on-request';
     if (state.thread && loadedThread !== state.thread) {
       await codex.request('thread/resume', { threadId: state.thread, cwd: snapshot.workspace, model: snapshot.model, sandbox: snapshot.sandbox, approvalPolicy, excludeTurns: true });
@@ -241,7 +270,7 @@ async function execute(job) {
     run.threadId = state.thread;
     run.submitting = true;
     const submit = codex.request('turn/start', { threadId: run.threadId, model: snapshot.model, effort: snapshot.effort, approvalPolicy, sandboxPolicy: snapshot.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : undefined, input, clientUserMessageId: job.id,
-      additionalContext: { 'weixin-memory': { kind: 'application', value: memoryPrompt(selectedMemory) }, 'weixin-channel': { kind: 'application', value: `你通过微信与用户交互，最终回答将送回微信。保持适合手机阅读的篇幅。普通聊天不附带任务编号，用户主动查询任务时按需提供。回复风格仅影响表达，任务和安全要求照常。长期记忆由本人明确命令或插件设置保存，不要仅根据普通对话声称已保存长期记忆；需要时提示用户发送“记住：正文”。\n${snapshot.persona}\n${deliveryInstructions}` } } }, 0).then(result => started(result.turn.id, run));
+      additionalContext: { 'weixin-memory': { kind: 'application', value: memoryPrompt(selectedMemory) }, 'weixin-channel': { kind: 'application', value: `你通过微信与用户交互，最终回答将送回微信。保持适合手机阅读的篇幅。普通聊天不附带任务编号，用户主动查询任务时按需提供。回复风格仅影响表达，任务和安全要求照常。长期记忆由插件管理，自动整理在后台异步进行；未收到保存确认前不要声称已保存。明确保存可提示用户发送“记住：正文”，不能从附件或你的回答触发保存。\n${snapshot.persona}\n${deliveryInstructions}` } } }, 0).then(result => started(result.turn.id, run));
     await Promise.race([submit, done.promise]);
     const status = await done.promise;
     if (status !== 'completed') return { status, text: status === 'interrupted' ? '本轮任务已停止。' : 'Codex 执行失败，请查看本机任务记录。' };
@@ -256,10 +285,81 @@ async function execute(job) {
     if (run.stopRequested) return { status: 'interrupted', text: '本轮任务已停止。' };
     throw error;
   } finally {
+    run.settled = true;
+    run.ready.resolve(null);
+    // Resolve the old turn's admissions before starting another task. Prepared
+    // follow-ups can then safely join the normal queue without overtaking it.
+    await run.followUps;
     clearTimeout(run.timer);
     if (run.approval) { clearTimeout(run.approval.timer); try { decline(run.approval); } catch {} }
     current = null;
   }
+}
+async function supplement(run, job) {
+  const turnId = await run.ready.promise;
+  const active = () => current === run && !run.settled && !run.stopRequested && run.codex === app;
+  const finish = async (status, text) => {
+    job.supplementStatus = status; job.result = text; job.finishedAt = Date.now();
+    await persist();
+    notify(job, text, 'supplementReceipt');
+  };
+  if (run.stopRequested || closing) return finish('rejected', '原任务已停止，这条补充未提交。');
+  try {
+    job.supplementStatus = 'preparing'; job.mediaDirectory ||= newMediaDirectory(); await persist();
+    job.preparedInput = await prepareInput(job, run.settings, client, run.controller.signal);
+    await persist();
+    if (job.inputErrors.length && !job.text.trim() && !job.attachments.length) return finish('rejected', '未能读取这条补充的附件，请核对后重新发送。');
+    const voiceText = !job.text.trim() && job.media?.length === 1 ? job.attachments.find(item => item.kind === 'voice')?.transcript : null;
+    const operation = voiceText ? parseMemoryCommand(voiceText) : null;
+    if (operation) {
+      job.memoryOperation = operation;
+      const result = await mutate(() => memoryAction(operation, job, true));
+      if (!job.localOperation) return finish('local', result);
+      Object.assign(job, { status: 'completed', stage: 'result-ready', result, finishedAt: Date.now(), delivery: 'pending' });
+      delete job.supplementStatus;
+      queueResult(state, job); await persist(); void delivery.drain();
+      notify(job, '备份已准备，加入回传队列。', 'supplementReceipt'); return;
+    }
+    if (run.stopRequested || closing) return finish('rejected', '原任务已停止，这条补充未提交。');
+    if (turnId && active()) {
+      job.supplementStatus = 'sending'; await persist();
+      // Recheck after disk I/O. Never steer a replacement turn or resubmit an
+      // ambiguous RPC as a new task: either could execute the same input twice.
+      if (active()) {
+        try {
+          await run.codex.request('turn/steer', { threadId: run.threadId, expectedTurnId: turnId, input: job.preparedInput, clientUserMessageId: job.id });
+        } catch (error) {
+          if (error.rpcCode !== -32600 || error.rpcMessage !== 'no active turn to steer') {
+            return finish(error.rpcCode === undefined ? 'unknown' : 'rejected', error.rpcCode === undefined
+              ? '暂未确认补充是否送达，请查看本轮结果；不会自动重发。'
+              : '本轮未接收这条补充，请核对后重新发送。');
+          }
+          // The server explicitly confirmed that this turn did not take input.
+          return queueFollowUp(job);
+        }
+        return finish('accepted', ['已补充到正在运行的这一轮。', ...job.inputErrors.map(message => '附件提示：' + message)].join('\n'));
+      }
+    }
+    if (run.stopRequested || closing) return finish('rejected', '原任务已停止，这条补充未提交。');
+    return queueFollowUp(job);
+  } catch (error) {
+    if (job.supplementStatus === 'sending') throw error;
+    return finish('rejected', run.stopRequested || closing ? '原任务已停止，这条补充未提交。' : '未能处理这条补充的内容或附件，请核对后重新发送。');
+  }
+}
+async function queueFollowUp(job) {
+  job.status = 'pending'; delete job.supplementStatus;
+  await persist();
+  notify(job, '原轮次已结束，这条消息已转为独立任务，按顺序处理。', 'supplementReceipt');
+}
+function scheduleSupplement(run, job, admitted) {
+  // Observe admission failures immediately even when an older media input is
+  // still being prepared, then surface them in the same serial processing lane.
+  const admission = admitted.then(() => null, error => error);
+  const pending = run.followUps.then(async () => { const error = await admission; if (error) throw error; await supplement(run, job); }).catch(() => {
+    lastError = '补充状态保存失败，消息处理已暂停；请核对原任务，勿重复提交。'; log(lastError); polling?.abort();
+  }).finally(() => { supplements.delete(job.id); });
+  run.followUps = pending; supplements.set(job.id, pending);
 }
 async function drain() {
   if (worker || closing) return;
@@ -279,11 +379,13 @@ async function drain() {
       queueResult(state, job);
       await persist();
       void delivery.drain();
+      try { await queueLearning(job); } catch { log('后台记忆整理排队失败，前台任务结果已保存。'); }
     }
   } catch (error) { lastError = '本机状态保存失败，消息处理已暂停。'; log(lastError); polling?.abort(); }
-  finally { worker = false; }
+  finally { worker = false; memoryWorker.kick(); }
 }
 function taskSummary(task) {
+  if (task.status === 'supplement') return `${taskState(task)}\n原任务：${task.parentTaskId}\n接收回执：${task.receipt === 'sent' ? '已提交发送' : task.receipt === 'sending' ? '发送中' : '投递未确认'}\n补充确认：${({ sent: '已提交发送', sending: '发送中', unknown: '投递未确认' })[task.supplementReceipt] || '尚未发送'}`;
   const initial = state.outbox.find(entry => entry.taskId === task.taskId && entry.accountKey === task.accountKey && entry.kind === 'initial');
   const latest = state.outbox.filter(entry => entry.taskId === task.taskId && entry.accountKey === task.accountKey && entry.kind === 'resend').at(-1);
   const labels = { pending: '排队中', sending: '回传中', sent: '已提交发送', partial: '部分失败或未确认', unknown: '投递未确认', failed: '失败' };
@@ -293,9 +395,19 @@ function taskSummary(task) {
 }
 async function controlMessage(job) {
   const text = job.text.trim();
-  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/tasks [页码] 查看最近任务编号\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/memory 查看记忆命令\n/stop 停止当前任务\n/new 开始新会话\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
+  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/tasks [页码] 查看最近任务编号\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/collect 开始暂存材料\n/analyze [问题] 整批提交独立任务\n/discard 清空并结束收集\n/memory 查看记忆命令\n/stop 停止当前任务\n/new 开始新会话\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
   const memoryCommand = parseMemoryCommand(text);
   if (memoryCommand) return memoryAction(memoryCommand, job);
+  if (text === '/collect') {
+    if (state.collection) return `正在收集，已有 ${state.collection.messages.length} 条材料。发 /analyze 提交，或 /discard 清空。`;
+    state.collection = { accountKey: job.accountKey, messages: [], createdAt: Date.now() };
+    return '已开始收集。发完后用 /analyze 问题 提交独立任务，或 /discard 清空；后台重启会保留材料。';
+  }
+  if (text === '/discard') {
+    const existed = Boolean(state.collection); delete state.collection;
+    return existed ? '已清空暂存材料并结束收集。' : '当前没有暂存材料。';
+  }
+  if (/^\/analyze(?:\s|$)/u.test(text)) return null;
   const tasksCommand = text.match(/^\/tasks(?:\s+([\s\S]*))?$/);
   if (tasksCommand) {
     const tasks = ownedState().inbox.slice().reverse();
@@ -312,6 +424,7 @@ async function controlMessage(job) {
   if (result) {
     const task = findTask(state, accountKey(account), result[1]);
     if (!task) return '未找到该任务，或记录已过期。';
+    if (task.status === 'supplement') return `${task.taskId} · ${taskSummary(task)}\n${task.result || '补充仍在处理中。'}\n/result ${task.parentTaskId} 查看原任务结果与附件。`;
     if (!task.result) return `${task.taskId} · ${taskState(task)}，尚无可取回的结果。`;
     const available = await Promise.all((task.outputs || []).map(attachmentState));
     if (result[2]) {
@@ -324,12 +437,14 @@ async function controlMessage(job) {
     }
     return `${task.taskId} · ${taskSummary(task)}\n${task.result}\n` + (task.outputs || []).map((output,index) => `附件 ${index + 1} ${output.name || output.kind}：${available[index]}；原状态 ${output.delivery}`).join('\n') + (available.length ? `\n重发附件：/result ${task.taskId} attachments [编号]` : '');
   }
-  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model}\n正在执行 ${current ? '是' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}\n任务编号与列表：/tasks`;
+  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model}\n消息处理 ${settings.messageMode === 'steer' ? '运行中补充' : '逐条处理'}\n正在执行 ${current ? '是' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n${state.collection ? `暂存 ${state.collection.messages.length}/${maxCollectedMessages} 条，发 /analyze 提交或 /discard 清空\n` : ''}时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}\n任务编号与列表：/tasks`;
   if (text === '/stop') return current ? interrupt() : delivery.busy() ? '当前没有执行中的任务，已生成的结果仍按顺序回传。' : '当前没有执行中的任务。';
   if (text === '/new') {
+    await memoryWorker.cancel();
+    if (state.collection?.messages.length) return '请先用 /analyze 提交暂存材料，或 /discard 清空，再开始新会话。';
     if (busy()) return '请先等待执行和排队任务结束（包含结果回传），再开始新会话。/stop 只停止当前任务。';
     if (loadedThread && app) { await app.request('thread/unsubscribe', { threadId: loadedThread }); loadedThread = null; }
-    state.thread = null; await persist(); return '已开始新会话，下一条任务使用新的上下文。';
+    state.thread = null; delete state.collection; await persist(); return '已开始新会话，下一条任务使用新的上下文。';
   }
   const list = text.match(/^\/(?:list|history)(?:\s+(.*))?$/);
   if (list) {
@@ -345,6 +460,8 @@ async function controlMessage(job) {
   }
   const use = text.match(/^\/use(?:\s+(.*))?$/);
   if (use) {
+    await memoryWorker.cancel();
+    if (state.collection?.messages.length) return '请先用 /analyze 提交暂存材料，或 /discard 清空，再切换会话。';
     if (busy()) return '请先等待执行和排队任务结束（包含结果回传），再切换会话。/stop 只停止当前任务。';
     const selector = use[1]?.trim();
     if (!selector) return '用法：/list 查看会话，再发送 /use 2；也支持完整会话 ID。';
@@ -361,7 +478,7 @@ async function controlMessage(job) {
     if (loadedThread) { await codex.request('thread/unsubscribe', { threadId: loadedThread }); loadedThread = null; }
     // Keep the old selection if resume fails (deleted thread or another active writer).
     await codex.request('thread/resume', { threadId: target.id, cwd: workspace, model: settings.model, sandbox: settings.sandbox, approvalPolicy: settings.sandbox === 'danger-full-access' ? 'never' : 'on-request', excludeTurns: true });
-    loadedThread = target.id; state.thread = target.id;
+    loadedThread = target.id; state.thread = target.id; delete state.collection;
     return `已切换到：${target.title}\n工作目录 ${workspace}\n后续消息将继续此会话。`;
   }
   const match = text.match(/^\/(approve|reject)\s+(\d{6})$/);
@@ -395,25 +512,52 @@ async function receive(raw) {
     const command = parseMemoryCommand(job.text);
     if (command?.action === 'restore' && job.media?.length === 1 && job.media[0].type === 4) job.memoryOperation = command;
     else if (command) result = '记忆操作请单独发送文字；仅 /memory restore 可同时附一份 JSON 备份。';
+    else if (/^\/[a-z]+(?:\s|$)/i.test(job.text.trim())) result = '控制指令请单独发送文字；材料请先发送，再用 /analyze 提交。';
   }
   if (result === null && !job.text.trim() && !job.media?.length) result = '未能识别消息内容，请发送文字、图片、语音、视频或文件。';
-  if (result === null && (job.media?.length || 0) > 4) result = '单条消息最多处理 4 个附件，请拆分发送。';
-  if (result === null && state.inbox.filter(x => ['pending', 'running'].includes(x.status)).length >= 6) result = '任务队列已满，请稍后发送。';
+  if (result === null && (job.media?.length || 0) > maxAttachments) result = '单条消息最多处理 4 个附件，请拆分发送。';
+  const analyze = !job.hasMedia && job.text.trim().match(/^\/analyze(?:\s+([\s\S]*))?$/u);
+  if (result === null && analyze) {
+    const question = analyze[1]?.trim();
+    const messages = state.collection?.messages || [];
+    if (!messages.length && !question) result = '没有待分析的材料。可先发 /collect，或发 /analyze 加上问题。';
+    else { job.text = question || '请分析以下材料。'; job.batch = true; job.inputs = messages; }
+  } else if (result === null && state.collection && !job.memoryOperation) {
+    const messages = state.collection.messages;
+    if (messages.length >= maxCollectedMessages) result = '已收集 12 条，请先用 /analyze 提交本批，或 /discard 清空。';
+    else if (messages.reduce((sum, source) => sum + source.media.length, 0) + job.media.length > maxAttachments) result = '一批最多 4 个附件，请先用 /analyze 提交本批。';
+    else {
+      messages.push({ id: job.id, text: job.text, media: job.media });
+      result = `已收集 ${messages.length} 条材料。发 /analyze 问题 提交。`;
+    }
+  }
+  if (result === null && state.inbox.filter(x => ['pending', 'running'].includes(x.status) || supplements.has(x.id)).length >= 6) result = '任务队列已满，请稍后发送。';
   if (result === null && state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length >= 200) result = '结果回传积压，请稍后再发送任务。';
+  const target = result === null && !job.batch && !job.memoryOperation && settings.messageMode === 'steer'
+    && current && !current.settled && !current.stopRequested && current.job.accountKey === job.accountKey
+    && !state.inbox.some(item => item.status === 'pending') ? current : null;
+  if (target && supplements.size >= 4) result = '待发送的补充已满，请稍后再发。';
+  const isSupplement = target && result === null;
   if (job.localOperation) {
     Object.assign(job, { status: 'completed', stage: 'result-ready', receipt: 'sending', delivery: 'pending', createdAt: Date.now(), finishedAt: Date.now(), result });
     state.inbox.push(job); queueResult(state, job);
     result = '备份已准备，加入回传队列。';
   } else if (result === null) {
+    memoryWorker.preempt();
     retainJobs();
-    Object.assign(job, { status: 'pending', receipt: 'sending', createdAt: Date.now() });
+    Object.assign(job, { status: isSupplement ? 'supplement' : 'pending', receipt: 'sending', createdAt: Date.now() });
+    if (isSupplement) { job.parentTaskId = target.job.taskId; job.supplementStatus = 'pending'; }
     state.inbox.push(job);
+    if (job.batch) delete state.collection;
   }
   state.seen.push(job.id); state.seen = state.seen.slice(-10000);
   // Admission and deduplication are durable before any reply or task execution.
-  await persist();
-  notify(job, result ?? (worker ? '已接收，正在本会话中排队。' : '已接收，Codex 正在处理。'));
-  if (result === null) void drain();
+  const admission = isSupplement ? Promise.withResolvers() : null;
+  if (admission) scheduleSupplement(target, job, admission.promise);
+  try { await persist(); } catch (error) { admission?.reject(error); throw error; }
+  notify(job, result ?? (isSupplement ? '已接收，正在补充当前任务。' : worker ? '已接收，正在本会话中排队。' : '已接收，Codex 正在处理。'));
+  if (isSupplement) admission.resolve();
+  else if (result === null) void drain();
   if (job.localOperation) void delivery.drain();
 }
 function connect() {
@@ -444,7 +588,7 @@ function connect() {
       }
     }
   })().catch(() => { if (!controller.signal.aborted) { connected = false; lastError = '消息接收已停止，请检查本机日志。'; log(lastError); } });
-  void delivery.drain(); void drain();
+  void delivery.drain(); void drain(); memoryWorker.kick();
 }
 async function login() {
   if (account) throw new Error('已有微信绑定，请先断开当前微信再绑定');
@@ -471,7 +615,7 @@ async function login() {
           if (!result.bot_token || !result.ilink_bot_id || !result.ilink_user_id) throw new Error('微信授权响应缺少必要信息');
           const next = { token: result.bot_token, bot: result.ilink_bot_id, owner: result.ilink_user_id, baseurl: trustedOrigin(result.baseurl || 'https://ilinkai.weixin.qq.com') };
           polling?.abort();
-          if (account?.owner !== next.owner || account?.bot !== next.bot) { state = { accountKey: accountKey(next), cursor: '', inbox: [], outbox: [], seen: [], history: state.history, thread: null }; await persist(); }
+          if (account?.owner !== next.owner || account?.bot !== next.bot) { state = { accountKey: accountKey(next), cursor: '', inbox: [], outbox: [], memoryJobs: [], seen: [], history: state.history, thread: null }; await persist(); }
           await save('account', next); account = next; client = createClient(account); login.active = false; login.image = null; connect(); return;
         }
         if (['expired', 'verify_code_blocked', 'binded_redirect'].includes(result.status)) break;
@@ -484,8 +628,9 @@ async function login() {
 }
 function publicStatus() {
   return { connected, bound: Boolean(account), account: account ? { userId: account.owner, botId: account.bot } : null, lastError, login: session ? { active: session.active, status: session.status, image: session.image } : null,
-    version: '0.6.0', busy: busy(true) || mutating, diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approval) } : null,
-    outboxPending: state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length, tasks: ownedState().inbox.slice(-30).reverse().map(({ taskId, text, status, stage, receipt, delivery, result, memoryUsed, memoryError, createdAt, startedAt, finishedAt, deliveredAt, attachments, outputs }) => ({ attachments: (attachments || []).map(({kind, name}) => ({kind, name})), outputs: (outputs || []).map(({kind, name, delivery}) => ({kind, name, delivery})), taskId, stage, memoryUsed, memoryError, title: (text || '微信媒体任务').slice(0, 120), status, receipt, delivery, result, createdAt, startedAt, finishedAt, deliveredAt })), history: ownedState().history };
+    version: '0.7.0', busy: busy(true) || mutating || Boolean(memoryWorker.active), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approval) } : null,
+    collection: state.collection ? { messages: state.collection.messages.length, attachments: state.collection.messages.reduce((sum, source) => sum + source.media.length, 0) } : null,
+    outboxPending: state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length, tasks: ownedState().inbox.slice(-30).reverse().map(({ taskId, parentTaskId, supplementStatus, supplementReceipt, text, status, stage, receipt, delivery, result, memoryUsed, memoryError, createdAt, startedAt, finishedAt, deliveredAt, attachments, outputs }) => ({ attachments: (attachments || []).map(({kind, name}) => ({kind, name})), outputs: (outputs || []).map(({kind, name, delivery}) => ({kind, name, delivery})), taskId, parentTaskId, supplementStatus, supplementReceipt, stage, memoryUsed, memoryError, title: (text || '微信媒体任务').slice(0, 120), status, receipt, delivery, result, createdAt, startedAt, finishedAt, deliveredAt })), history: ownedState().history };
 }
 async function action(name, body) {
   if (name === 'status') return publicStatus();
@@ -493,36 +638,44 @@ async function action(name, body) {
   if (name === 'memoryList' || name === 'memoryExport') {
     const document = await memory.read(accountKey(account));
     if (name === 'memoryExport') return { text: exportMemory(document, body.format), format: body.format || 'json' };
-    return { entries: document.entries, used: document.entries.length, capacity: settings.memoryCapacity, always: document.entries.filter(entry => entry.mode === 'always').length };
+    return { entries: document.entries.filter(entry => entry.scope === 'global' || entry.scope === currentScope()), used: document.entries.length, capacity: settings.memoryCapacity, always: document.entries.filter(entry => entry.mode === 'always').length, scope: currentScope(), suggestions: document.suggestions.filter(item => item.expiresAt > Date.now() && (item.operation.scope === 'global' || item.operation.scope === currentScope())), changes: document.changes.map(({id,entryId,createdAt}) => ({id,entryId,createdAt})) };
   }
   if (name === 'memoryChange') {
     if (!/^[0-9a-f-]{36}$/i.test(body.requestId || '')) throw new Error('记忆操作缺少请求编号');
-    if (!['add','update','delete','restore'].includes(body.action)) throw new Error('记忆操作无效');
+    if (!['add','update','delete','restore','accept','dismiss','undo'].includes(body.action)) throw new Error('记忆操作无效');
+    if (body.scope === 'workspace' && body.expectedWorkspace !== currentScope()) throw new Error('工作区已切换，请刷新记忆列表后重试');
+    await memoryWorker.cancel();
+    body = { ...body, contextScope: currentScope() };
+    if (body.scope === 'workspace') body = { ...body, scope: currentScope() };
     return memory.change(accountKey(account), 'ui:' + body.requestId, { ...body, ...(body.action === 'add' ? { source: '插件设置' } : {}) });
   }
   if (name === 'login') { await login(); return publicStatus(); }
   if (name === 'pin') { if (!session?.active || !session.status.includes('need_verifycode') || !/^\d{4,12}$/.test(body.pin)) throw new Error('请输入手机显示的数字验证码'); session.pin = body.pin; return { ok: true }; }
   if (name === 'cancelLogin') { session?.controller.abort(); if (session) { session.active = false; session.image = null; session.status = 'cancelled'; } return { ok: true }; }
   if (name === 'save') {
+    await memoryWorker.cancel();
     if (busy(true)) throw new Error('请等待任务结束后保存设置');
     const next = await validateSettings({ ...settings, ...body });
+    if (next.workspace !== settings.workspace && state.collection?.messages.length) throw new Error('请先用 /analyze 提交暂存材料，或 /discard 清空，再更换工作目录');
     if (next.memoryDirectory !== settings.memoryDirectory) await memory.migrate(next.memoryDirectory);
     await save('settings', next);
     memory.directory = next.memoryDirectory; memory.capacity = next.memoryCapacity;
-    if (settings.workspace !== next.workspace || settings.sandbox !== next.sandbox) { app?.close(); app = null; loadedThread = null; }
-    if (settings.workspace !== next.workspace) { state.thread = null; await persist(); }
-    settings = next; return publicStatus();
+    if (settings.workspace !== next.workspace || settings.sandbox !== next.sandbox) { const previous = app; app = null; loadedThread = null; await previous?.close(); }
+    if (settings.workspace !== next.workspace) { state.thread = null; delete state.collection; await persist(); }
+    settings = next; memoryWorker.kick(); return publicStatus();
   }
   if (name === 'stop') return { message: await interrupt() };
   if (name === 'reconnect') { connected = false; lastError = ''; connect(); return publicStatus(); }
   if (name === 'logout') {
+    await memoryWorker.cancel();
     if (busy(true)) throw new Error('请先等待任务结束再断开微信');
+    if (state.collection?.messages.length) throw new Error('请先用 /analyze 提交暂存材料，或 /discard 清空，再断开微信');
     session?.controller.abort(); if (session) { session.active = false; session.image = null; }
     polling?.abort(); connected = false;
     await rm(home + '/account.json', { force: true }); account = null;
-    state.outbox = []; state.accountKey = null; delete state.memoryConfirmation;
+    state.outbox = []; state.memoryJobs = []; state.accountKey = null; delete state.memoryConfirmation; delete state.collection;
     state.cursor = ''; state.thread = null; state.inbox = []; state.seen = []; delete state.replyContext; delete state.sessionChoices; await persist();
-    app?.close(); app = null; loadedThread = null; return publicStatus();
+    const previous = app; app = null; loadedThread = null; await previous?.close(); return publicStatus();
   }
   throw new Error('不支持的操作');
 }
@@ -562,7 +715,8 @@ if (!isWindows) await rm(socket, { force: true });
 server.listen(socket, async () => { if (!isWindows) await chmod(socket, 0o600); log('微信后台已就绪'); connect(); });
 async function shutdown() {
   if (closing) return; closing = true;
-  polling?.abort(); session?.controller.abort(); current?.controller.abort(); delivery.abort(); complete('interrupted'); await persist().catch(() => {}); disposeAudio(); app?.close();
+  await memoryWorker.cancel();
+  polling?.abort(); session?.controller.abort(); current?.controller.abort(); delivery.abort(); complete('interrupted'); await persist().catch(() => {}); disposeAudio(); await app?.close();
   server.close(); await writing.catch(() => {}); if (!isWindows) await rm(socket, { force: true }); await lock.close(); await rm(home + '/daemon.lock', { force: true }); process.exit(0);
 }
 process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);
