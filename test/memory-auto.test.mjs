@@ -225,3 +225,15 @@ test('preference recall reserves slots for relevant facts and exposes workspace 
  const chosen=selectMemory({entries},'数据库',scope);
  assert.equal(chosen.entries[0].id,'M0010');assert.equal(chosen.entries.filter(e=>e.category==='preference').length,2);assert.ok(chosen.entries.some(e=>e.id==='M0011'));assert.ok(chosen.characters<=1200);
 });
+
+test('extractor preserves Windows startup variable casing while excluding unrelated secrets',async t=>{
+ const root=await mkdtemp(join(tmpdir(),'wx-extractor-env-'));t.after(()=>rm(root,{recursive:true,force:true}));
+ const original={Path:process.env.Path,ComSpec:process.env.ComSpec,WX_UNRELATED_SECRET:process.env.WX_UNRELATED_SECRET};
+ process.env.Path='synthetic-path';process.env.ComSpec='synthetic-command';process.env.WX_UNRELATED_SECRET='synthetic-private';
+ t.after(()=>{for(const [name,value] of Object.entries(original)){if(value===undefined)delete process.env[name];else process.env[name]=value;}});
+ const executable=join(root,'extractor.cjs');
+ await writeFile(executable,`process.stdin.resume();process.stdin.on('end',()=>console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:JSON.stringify({candidates:[{text:JSON.stringify({path:process.env.Path,comspec:process.env.ComSpec,unrelated:Boolean(process.env.WX_UNRELATED_SECRET)})}]})}})));`);
+ const {extractMemory}=await import('../runtime/memory-extractor.mjs');
+ const candidates=await extractMemory({executable,model:'synthetic',connection:{model_provider:'openai'},batch:{sources:[],entries:[]},signal:new AbortController().signal});
+ assert.deepEqual(JSON.parse(candidates[0].text),{path:'synthetic-path',comspec:'synthetic-command',unrelated:false});
+});

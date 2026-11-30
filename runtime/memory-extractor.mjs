@@ -51,7 +51,7 @@ export async function extractMemory({ executable, model, batch, signal, connecti
   args.push(...routing.args,'-');
   // Keep authentication and platform startup variables; never inherit arbitrary
   // application secrets or the task workspace's instructions/configuration.
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(?:PATH|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|SYSTEMROOT|SystemRoot|WINDIR|COMSPEC|PATHEXT|TMPDIR|TMP|TEMP|CODEX_HOME|LANG|LC_ALL|HTTPS_PROXY|HTTP_PROXY|NO_PROXY|SSL_CERT_FILE|NODE_EXTRA_CA_CERTS|TEST_AUTO_.*|TEST_CALLS|TEST_RELEASE)$/.test(key)));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(?:PATH|HOME|USERPROFILE|LOCALAPPDATA|APPDATA|SYSTEMROOT|WINDIR|COMSPEC|PATHEXT|TMPDIR|TMP|TEMP|CODEX_HOME|LANG|LC_ALL|HTTPS_PROXY|HTTP_PROXY|NO_PROXY|SSL_CERT_FILE|NODE_EXTRA_CA_CERTS|TEST_AUTO_CANDIDATES|TEST_AUTO_HOLD|TEST_AUTO_DELAY|TEST_CALLS|TEST_RELEASE)$/.test(key.toUpperCase())));
   Object.assign(env,routing.env);
   let child;
   try {
