@@ -29,7 +29,10 @@
     button:disabled { opacity: .5; cursor: default; }
     :focus-visible { outline: 2px solid #218759; outline-offset: 3px; }
     @media(max-width: 480px) { main { padding: 16px; } .title-row { display: block; } .state { display: block; margin-top: 4px; } }
-  </style>
+  /* Keep the host viewport stable; expanding content scrolls inside the app. */
+html,body{height:100%;overflow:hidden}
+main{box-sizing:border-box;height:560px;max-height:100%;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;overflow-anchor:none}
+</style>
 </head>
 <body>
 <main>
@@ -148,8 +151,9 @@
   element('search').addEventListener('input', render);
   (async () => {
     try {
-      await request('ui/initialize', { appInfo: { name: 'weixin-history', version: '0.7.1' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
+      await request('ui/initialize', { appInfo: { name: 'weixin-history', version: '0.7.2' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
       window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
+window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/size-changed',params:{height:560}},'*');
       await refresh();
     } catch (error) { element('notice').textContent = error.message; }
   })();

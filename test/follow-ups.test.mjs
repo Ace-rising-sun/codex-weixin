@@ -185,12 +185,14 @@ test('memory commands and approvals stay outside steering; voice changes still n
   const start = await f.until(s => s.current?.approval);
   await f.command('记住：喜欢简短回复', /已记住/);
   await f.push('', { raw: raw('voice', [voice('记住：语音待确认')]) });
-  await f.until(s => s.tasks[0]?.supplementStatus === 'local');
+  // Local completion is persisted before its asynchronous confirmation is sent.
+  await f.until(async s => s.tasks[0]?.supplementStatus === 'local' && (await f.sent()).map(text).some(value => value.includes('/memory confirm')));
   assert.equal((await testControl(f.home, 'memoryList')).entries.length, 1);
   assert.equal((await steers(f)).length, 0);
   const prompt = (await f.sent()).map(text).find(value => value.includes('/memory confirm'));
   const code = prompt.match(/confirm (\d{6})/)[1];
   await f.command('/memory confirm ' + code, /已记住/);
+  await f.until(async () => (await f.sent()).map(text).some(value => value.includes('/approve')));
   const approval = (await f.sent()).map(text).find(value => value.includes('/approve'));
   await f.command('/approve ' + approval.match(/approve (\d{6})/)[1], /已批准/);
   await f.until(done);
