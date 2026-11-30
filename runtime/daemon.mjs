@@ -626,14 +626,52 @@ async function login() {
     } catch (error) { login.active = false; login.image = null; login.status = 'failed'; lastError = safeError(error); }
   })();
 }
-function publicStatus() {
+function publicStatus(includeRecords = true) {
   return { connected, bound: Boolean(account), account: account ? { userId: account.owner, botId: account.bot } : null, lastError, login: session ? { active: session.active, status: session.status, image: session.image } : null,
-    version: '0.7.0', busy: busy(true) || mutating || Boolean(memoryWorker.active), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approval) } : null,
+    version: '0.7.1', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approval) } : null,
     collection: state.collection ? { messages: state.collection.messages.length, attachments: state.collection.messages.reduce((sum, source) => sum + source.media.length, 0) } : null,
-    outboxPending: state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length, tasks: ownedState().inbox.slice(-30).reverse().map(({ taskId, parentTaskId, supplementStatus, supplementReceipt, text, status, stage, receipt, delivery, result, memoryUsed, memoryError, createdAt, startedAt, finishedAt, deliveredAt, attachments, outputs }) => ({ attachments: (attachments || []).map(({kind, name}) => ({kind, name})), outputs: (outputs || []).map(({kind, name, delivery}) => ({kind, name, delivery})), taskId, parentTaskId, supplementStatus, supplementReceipt, stage, memoryUsed, memoryError, title: (text || '微信媒体任务').slice(0, 120), status, receipt, delivery, result, createdAt, startedAt, finishedAt, deliveredAt })), history: ownedState().history };
+    outboxPending: state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length, ...(includeRecords ? {tasks: ownedState().inbox.slice(-30).reverse().map(({ taskId, parentTaskId, supplementStatus, supplementReceipt, text, status, stage, receipt, delivery, result, memoryUsed, memoryError, createdAt, startedAt, finishedAt, deliveredAt, attachments, outputs }) => ({ attachments: (attachments || []).map(({kind, name}) => ({kind, name})), outputs: (outputs || []).map(({kind, name, delivery}) => ({kind, name, delivery})), taskId, parentTaskId, supplementStatus, supplementReceipt, stage, memoryUsed, memoryError, title: (text || '微信媒体任务').slice(0, 120), status, receipt, delivery, result, createdAt, startedAt, finishedAt, deliveredAt })), history: ownedState().history } : {}) };
+}
+function taskTitle(job) {
+  if (job.text?.trim()) return job.text.trim().slice(0,120);
+  const voice = job.attachments?.find(item => item.kind === 'voice' && item.transcript)?.transcript;
+  if (voice) return ('语音 · '+voice).slice(0,120);
+  const labels = {image:'图片',voice:'语音',video:'视频',file:'文件'};
+  const names = (job.attachments || []).map(item => item.name || labels[item.kind]).filter(Boolean);
+  const kind = labels[job.attachments?.[0]?.kind] || ({2:'图片',3:'语音',4:'文件',5:'视频'})[job.media?.[0]?.type];
+  return ((kind ? kind+'任务' : '微信媒体任务') + (names.length ? ' · '+names.join('、') : '')).slice(0,120);
+}
+function taskNeedsAttention(job) {
+  return job.status === 'failed' || job.stage === 'approval' || ['unknown','partial','failed'].includes(job.delivery) || ['unknown','rejected'].includes(job.supplementStatus) || (job.receipt === 'unknown' && job.delivery !== 'sent');
+}
+function taskIsActive(job) { return ['pending','running'].includes(job.status) || (job.status === 'supplement' && ['pending','preparing','sending'].includes(job.supplementStatus)); }
+function taskList(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('任务筛选格式无效');
+  const { query = '', filter = 'all', page = 1 } = body;
+  if (typeof query !== 'string' || query.length > 120 || !['all','active','attention','finished'].includes(filter) || !Number.isSafeInteger(page) || page < 1 || page > 1000) throw new Error('任务筛选或页码无效');
+  const tasks = ownedState().inbox.slice().reverse();
+  const term = query.trim().toLocaleLowerCase();
+  const matches = tasks.filter(job => `${job.taskId} ${taskTitle(job)}`.toLocaleLowerCase().includes(term) && (filter === 'all' || (filter === 'active' ? taskIsActive(job) : filter === 'attention' ? taskNeedsAttention(job) : !taskIsActive(job))));
+  const pages = Math.max(1, Math.ceil(matches.length / 20)); const selectedPage = Math.min(page, pages);
+  return { connected, current: current ? {taskId:current.job.taskId,title:taskTitle(current.job)} : null, total:tasks.length, matched:matches.length, page:selectedPage, pages,
+    counts:{all:tasks.length,active:tasks.filter(taskIsActive).length,attention:tasks.filter(taskNeedsAttention).length,finished:tasks.filter(job => !taskIsActive(job)).length},
+    tasks:matches.slice((selectedPage-1)*20,selectedPage*20).map(job => ({taskId:job.taskId,title:taskTitle(job),state:taskState(job),active:taskIsActive(job),attention:taskNeedsAttention(job),createdAt:job.createdAt,startedAt:job.startedAt,finishedAt:job.finishedAt,delivery:job.delivery})) };
+}
+async function taskDetail(id) {
+  if (typeof id !== 'string' || !/^T[A-F0-9]{8,64}$/i.test(id)) throw new Error('任务编号无效');
+  const ownerKey = accountKey(account);
+  const task = findTask(state, ownerKey, id);
+  if (!task) throw new Error('未找到该任务，或记录已过期');
+  const outputs = await Promise.all((task.outputs || []).map(async output => ({name:output.name || output.kind,delivery:output.delivery,availability:await attachmentState(output)})));
+  if (ownerKey !== accountKey(account)) throw new Error('绑定账号已切换，请刷新任务记录');
+  return { taskId:task.taskId,title:taskTitle(task),state:taskState(task),summary:taskSummary(task),result:task.result || '',parentTaskId:task.parentTaskId,memoryIds:(task.memoryUsed || []).map(entry=>entry.id),
+    outputs };
 }
 async function action(name, body) {
   if (name === 'status') return publicStatus();
+  if (name === 'settingsStatus') return publicStatus(false);
+  if (name === 'tasks') return taskList(body);
+  if (name === 'task') return taskDetail(body.id);
   if (name === 'history') return listHistory(ownedState(), current?.threadId);
   if (name === 'memoryList' || name === 'memoryExport') {
     const document = await memory.read(accountKey(account));
@@ -693,7 +731,7 @@ const server = createServer(async (request, response) => {
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
     const name = request.url.slice(1);
     let result;
-    if (name === 'status' || name === 'history' || name === 'stop' || name === 'pin') result = await action(name, body);
+    if (['status','settingsStatus','tasks','task','history'].includes(name) || name === 'stop' || name === 'pin') result = await action(name, body);
     else result = await mutate(() => action(name, body));
     response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(result));
   } catch (error) { response.writeHead(400, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ error: /^[\p{Script=Han}]/u.test(error.message) ? error.message : '操作失败' })); }

@@ -26,7 +26,7 @@ test('MCP discovers native settings and app resource without side effects', { ti
     assert.deepEqual(listed.result.tools.find(tool => tool.name === 'weixin.settings.save').inputSchema.properties.messageMode.enum, ['immediate','steer']);
     assert.ok(listed.result.tools.find(x => x.name === 'weixin.login')._meta.ui.visibility.includes('app'));
     const entry = await call('tools/call', { name: 'weixin.settings.entry' });
-    assert.deepEqual(entry.result.structuredContent.layout[0].items.map(item=>item.tool), ['weixin.settings.open','weixin.history.view']);
+    assert.deepEqual(entry.result.structuredContent.layout[0].items.map(item=>item.tool), ['weixin.settings.open','weixin.tasks.view','weixin.history.view']);
     const historyTool=listed.result.tools.find(item=>item.name==='weixin.history.view');
     assert.equal(historyTool._meta.ui.resourceUri,'ui://codex-weixin/history');
     const historyPage=await call('resources/read',{uri:'ui://codex-weixin/history'});
@@ -36,6 +36,10 @@ test('MCP discovers native settings and app resource without side effects', { ti
     assert.match(resource.result.contents[0].text, /手机显示的验证码/);
     assert.match(resource.result.contents[0].text, /id="message-mode"/);
     assert.match(resource.result.contents[0].text, /运行中补充/);
+    assert.doesNotMatch(resource.result.contents[0].text, /id="tasks"|id="stop"|<details[^>]*\sopen(?:[\s=>])/);
+    const taskTool=listed.result.tools.find(tool=>tool.name==='weixin.tasks.view');assert.equal(taskTool._meta.ui.resourceUri,'ui://codex-weixin/tasks');
+    assert.deepEqual(listed.result.tools.find(tool=>tool.name==='weixin.tasks.detail')._meta.ui.visibility,['app']);
+    const taskPage=await call('resources/read',{uri:'ui://codex-weixin/tasks'});assert.match(taskPage.result.contents[0].text,/搜索任务内容或编号/);
     assert.doesNotMatch(JSON.stringify(listed), /bot_token/);
   } finally { child.kill(); }
 });

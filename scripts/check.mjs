@@ -33,7 +33,7 @@ if (
   !mcp.mcpServers["weixin-settings"].args[0].startsWith("${PLUGIN_ROOT}/")
 )
   throw Error("源码 MCP 配置必须可移植");
-for (const file of ["runtime/settings.html", "runtime/history.html"]) {
+for (const file of ["runtime/settings.html", "runtime/history.html", "runtime/tasks.html"]) {
   const html = await readFile(join(root, file), "utf8");
   for (const script of html.matchAll(/<script>([\s\S]*?)<\/script>/g))
     new (await import("node:vm")).Script(script[1]);

@@ -6,6 +6,8 @@ const uri = 'ui://codex-weixin/settings';
 const resource = { uri, name: '微信 Codex 设置', mimeType: 'text/html;profile=mcp-app' };
 const historyUri = 'ui://codex-weixin/history';
 const historyResource = { uri: historyUri, name: '微信会话历史', mimeType: 'text/html;profile=mcp-app' };
+const tasksUri = 'ui://codex-weixin/tasks';
+const tasksResource = { uri:tasksUri, name:'微信任务记录', mimeType:'text/html;profile=mcp-app' };
 const object = properties => ({ type: 'object', properties, additionalProperties: false });
 const appOnly = { ui: { visibility: ['app'] } };
 const native = { readTool: 'weixin.settings.entry', updateTool: 'weixin.settings.save' };
@@ -13,6 +15,10 @@ const tools = [
   { name: native.readTool, title: '微信设置入口', inputSchema: object({}), outputSchema: { type: 'object', properties: { schema: { type: 'object' }, values: { type: 'object' }, layout: { type: 'array', items: { type: 'object' } } }, required: ['schema', 'values', 'layout'] }, annotations: { readOnlyHint: true }, _meta: appOnly },
   { name: 'weixin.settings.open', title: '打开设置', description: '打开微信 Codex 的扫码连接、独立模型和工作目录设置。', inputSchema: object({}), annotations: { readOnlyHint: true }, _meta: { ui: { resourceUri: uri }, 'openai/outputTemplate': uri, 'openai/ui': { entrypoints: [{ type: 'global' }] } } },
   { name: 'weixin.history.view', title: '会话历史', description: '打开独立的微信会话历史列表，搜索并跳转到原 Codex 对话。', inputSchema: object({}), annotations: { readOnlyHint: true }, _meta: { ui: { resourceUri: historyUri }, 'openai/outputTemplate': historyUri, 'openai/ui': { entrypoints: [{ type: 'global' }] } } },
+  { name:'weixin.tasks.view', title:'任务记录', description:'独立查看微信任务、执行状态和结果，搜索与筛选最近记录。', inputSchema:object({}), annotations:{readOnlyHint:true}, _meta:{ui:{resourceUri:tasksUri},'openai/outputTemplate':tasksUri,'openai/ui':{entrypoints:[{type:'global'}]}} },
+  { name:'weixin.tasks.list', title:'读取任务记录', inputSchema:object({query:{type:'string',maxLength:120},filter:{type:'string',enum:['all','active','attention','finished']},page:{type:'integer',minimum:1,maximum:1000}}), annotations:{readOnlyHint:true}, _meta:appOnly },
+  { name:'weixin.tasks.detail', title:'读取任务结果', inputSchema:{...object({id:{type:'string'}}),required:['id']}, annotations:{readOnlyHint:true}, _meta:appOnly },
+  { name:'weixin.settings.status', title:'读取设置状态', inputSchema:object({}), annotations:{readOnlyHint:true}, _meta:appOnly },
   { name: 'weixin.history.list', title: '读取会话历史', inputSchema: object({}), annotations: { readOnlyHint: true }, _meta: appOnly },
   { name: 'weixin.status', title: '读取微信状态', inputSchema: object({}), annotations: { readOnlyHint: true }, _meta: appOnly },
   ...['login', 'cancelLogin', 'reconnect', 'logout', 'stop'].map(action => ({ name: 'weixin.' + action, title: ({ login: '本人扫码连接微信', cancelLogin: '取消扫码', reconnect: '重新连接', logout: '断开微信', stop: '停止当前任务' })[action], inputSchema: object({}), annotations: { destructiveHint: action === 'logout' }, _meta: appOnly })),
@@ -24,8 +30,11 @@ const tools = [
   { name: 'weixin.history.open', title: '打开历史会话', inputSchema: { ...object({ id: { type: 'string' } }), required: ['id'] }, _meta: appOnly },
 ];
 async function call(name, args) {
-  if (name === native.readTool) return { schema: object({}), values: {}, layout: [{ kind: 'group', title: '微信 Codex', items: [{ kind: 'tool', tool: 'weixin.settings.open' }, { kind: 'tool', tool: 'weixin.history.view' }] }] };
-  if (name === 'weixin.settings.open' || name === 'weixin.history.view') return { ready: true };
+  if (name === native.readTool) return { schema: object({}), values: {}, layout: [{ kind: 'group', title: '微信 Codex', items: [{ kind: 'tool', tool: 'weixin.settings.open' }, { kind: 'tool', tool: 'weixin.tasks.view' }, { kind: 'tool', tool: 'weixin.history.view' }] }] };
+  if (name === 'weixin.settings.open' || name === 'weixin.history.view' || name === 'weixin.tasks.view') return { ready: true };
+  if(name === 'weixin.tasks.list')return control('tasks', args);
+  if(name === 'weixin.tasks.detail')return control('task', args);
+  if(name === 'weixin.settings.status')return control('settingsStatus');
   if (name === 'weixin.history.list') return control('history');
   if (name === 'weixin.history.open') {
     const data = await control('history');
@@ -40,12 +49,13 @@ async function call(name, args) {
 async function dispatch(method, params) {
   const extension = { 'openai/settings': native };
   const capabilities = { tools: {}, resources: {}, extensions: extension };
-  if (method === 'server/discover') return { resultType: 'complete', supportedVersions: ['2026-07-28', '2025-11-25'], ttlMs: 0, cacheScope: 'private', _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'weixin-settings', version: '0.7.0' } }, capabilities };
-  if (method === 'initialize') return { protocolVersion: params.protocolVersion, serverInfo: { name: 'weixin-settings', version: '0.7.0' }, capabilities: { ...capabilities, experimental: extension } };
+  if (method === 'server/discover') return { resultType: 'complete', supportedVersions: ['2026-07-28', '2025-11-25'], ttlMs: 0, cacheScope: 'private', _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'weixin-settings', version: '0.7.1' } }, capabilities };
+  if (method === 'initialize') return { protocolVersion: params.protocolVersion, serverInfo: { name: 'weixin-settings', version: '0.7.1' }, capabilities: { ...capabilities, experimental: extension } };
   if (method === 'ping') return {};
   if (method === 'tools/list') return { tools };
-  if (method === 'resources/list') return { resources: [resource, historyResource] };
+  if (method === 'resources/list') return { resources: [resource, historyResource, tasksResource] };
   if (method === 'resources/templates/list') return { resourceTemplates: [] };
+  if (method === 'resources/read' && params.uri === tasksUri) return { contents:[{...tasksResource,text:await readFile(new URL('./tasks.html',import.meta.url),'utf8')}] };
   if (method === 'resources/read' && params.uri === historyUri) return { contents: [{ ...historyResource, text: await readFile(new URL('./history.html', import.meta.url), 'utf8') }] };
   if (method === 'resources/read' && params.uri === uri) return { contents: [{ ...resource, text: await readFile(new URL('./settings.html', import.meta.url), 'utf8') }] };
   if (method === 'tools/call') {
