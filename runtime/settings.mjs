@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline';
-import { readFile } from 'node:fs/promises';
+import { appHtml } from './app-view.mjs';
 import { openThread } from './platform.mjs';
 import { control } from './control.mjs';
 const uri = 'ui://codex-weixin/settings';
@@ -49,15 +49,15 @@ async function call(name, args) {
 async function dispatch(method, params) {
   const extension = { 'openai/settings': native };
   const capabilities = { tools: {}, resources: {}, extensions: extension };
-  if (method === 'server/discover') return { resultType: 'complete', supportedVersions: ['2026-07-28', '2025-11-25'], ttlMs: 0, cacheScope: 'private', _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'weixin-settings', version: '0.7.2' } }, capabilities };
-  if (method === 'initialize') return { protocolVersion: params.protocolVersion, serverInfo: { name: 'weixin-settings', version: '0.7.2' }, capabilities: { ...capabilities, experimental: extension } };
+  if (method === 'server/discover') return { resultType: 'complete', supportedVersions: ['2026-07-28', '2025-11-25'], ttlMs: 0, cacheScope: 'private', _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'weixin-settings', version: '0.7.3' } }, capabilities };
+  if (method === 'initialize') return { protocolVersion: params.protocolVersion, serverInfo: { name: 'weixin-settings', version: '0.7.3' }, capabilities: { ...capabilities, experimental: extension } };
   if (method === 'ping') return {};
   if (method === 'tools/list') return { tools };
   if (method === 'resources/list') return { resources: [resource, historyResource, tasksResource] };
   if (method === 'resources/templates/list') return { resourceTemplates: [] };
-  if (method === 'resources/read' && params.uri === tasksUri) return { contents:[{...tasksResource,text:await readFile(new URL('./tasks.html',import.meta.url),'utf8')}] };
-  if (method === 'resources/read' && params.uri === historyUri) return { contents: [{ ...historyResource, text: await readFile(new URL('./history.html', import.meta.url), 'utf8') }] };
-  if (method === 'resources/read' && params.uri === uri) return { contents: [{ ...resource, text: await readFile(new URL('./settings.html', import.meta.url), 'utf8') }] };
+  if (method === 'resources/read' && params.uri === tasksUri) return { contents:[{...tasksResource,text:await appHtml('tasks')}] };
+  if (method === 'resources/read' && params.uri === historyUri) return { contents: [{ ...historyResource, text: await appHtml('history') }] };
+  if (method === 'resources/read' && params.uri === uri) return { contents: [{ ...resource, text: await appHtml('settings') }] };
   if (method === 'tools/call') {
     try { return { content: [], structuredContent: await call(params.name, params.arguments || {}) }; }
     catch (error) { return { isError: true, content: [{ type: 'text', text: /^[\p{Script=Han}]/u.test(error.message) ? error.message : '微信后台未就绪，请运行项目中的安装程序后重试。' }] }; }
