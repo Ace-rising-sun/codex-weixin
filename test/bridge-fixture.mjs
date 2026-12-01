@@ -61,6 +61,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   }
   if(message.method==='thread/settings/update') {
     const p=message.params;threadSettings.set(p.threadId,{thread:{id:p.threadId},cwd:p.cwd,approvalsReviewer:p.approvalsReviewer,approvalPolicy:p.approvalPolicy,sandbox:p.sandboxPolicy});
+    event('thread/settings/updated',{threadId:p.threadId,threadSettings:{cwd:p.cwd,approvalsReviewer:process.env.TEST_WRONG_REVIEWER?'user':p.approvalsReviewer,approvalPolicy:p.approvalPolicy,sandboxPolicy:p.sandboxPolicy}});
   }
   if (message.method === 'account/rateLimits/read') {
     if (process.env.TEST_FAIL_QUOTA) { send({id:message.id,error:{code:-32000,message:'quota unavailable'}}); return; }

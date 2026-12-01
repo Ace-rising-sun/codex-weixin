@@ -21,14 +21,13 @@ test('saved reviewer is verified on the current, resumed and restarted conversat
 });
 
 test('saving permissions during execution freezes this turn and applies to the next without interruption', { timeout: 15000 }, async t => {
-  const f = await fixture(t, { holdTurn: true }); await f.push('hold-current');
-  const active = await f.until(s => s.current?.title === 'hold-current' && s.permissions.actual && s.tasks[0]?.stage === 'executing');
-  const job = (await f.disk()).inbox[0];
+  const f = await fixture(t, { holdTurn: true }); await f.push('hold-current',{id:'held-original'});
+  const active = await f.until(async s => s.current?.title === 'hold-current' && s.permissions.actual && (await f.calls()).some(call=>call.method==='turn/start'));
   const saved = await testControl(f.home, 'save', { sandbox: 'workspace-write', approvalsReviewer: 'auto_review' });
-  assert.equal(saved.permissions.status, 'pending'); assert.equal(saved.permissions.actual.sandbox, 'read-only');
+  assert.equal(saved.permissions.status, 'pending',JSON.stringify({current:saved.current,busy:saved.busy,lastError:saved.lastError,tasks:saved.tasks.map(job=>({status:job.status,stage:job.stage}))})); assert.equal(saved.permissions.actual.sandbox, 'read-only');
   assert.equal(saved.permissions.actual.approvalsReviewer, 'user'); assert.equal(saved.activeThread, active.activeThread);
   const invalid = await testControl(f.home, 'save', { model: 'different-model' }); assert.match(invalid.error, /其他设置/);
-  await f.push('next'); await f.finishTurn(job.id);
+  await f.push('next'); await f.finishTurn('held-original');
   const done = await f.until(s => s.tasks.length === 2 && finished(s));
   assert.equal(done.permissions.status, 'applied'); assert.equal(done.permissions.actual.approvalsReviewer, 'auto_review');
   const calls = await f.calls(), turns = calls.filter(call => call.method === 'turn/start');

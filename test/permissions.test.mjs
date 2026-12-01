@@ -44,6 +44,7 @@ test('concurrent manual approvals are queued and each code answers only its own 
   const first = f.approval.active.code;
   await f.approval.respond(first, true);
   await until(() => f.prompts.length === 2);
+  assert.match(f.prompts[1], /授权期限：仅本轮任务/);
   assert.equal(f.replies[0].id, 1); assert.deepEqual(f.replies[0].result, { decision: 'accept' });
   assert.match(await f.approval.respond(first, true), /无效或已过期/);
   await f.approval.respond(f.approval.active.code, false);
@@ -103,6 +104,8 @@ test('automatic reviews preserve their actual outcomes and redact diagnostic tex
   recordAutoReview(job, { reviewId: 'synthetic-review', review: { status: 'denied', rationale: 'token=synthetic-secret 操作超出授权' } });
   assert.equal(job.approvals.length, 1); assert.equal(job.approvals[0].status, 'auto_denied');
   assert.doesNotMatch(job.approvals[0].summary, /synthetic-secret/); assert.ok(approvalNeedsAttention(job));
+  recordAutoReview(job, {reviewId:'no-rationale',review:{status:'approved'}});
+  assert.equal(job.approvals[1].summary,'自动审查已通过');
 });
 
 test('permission prompts distinguish requested access from the command working directory', () => {

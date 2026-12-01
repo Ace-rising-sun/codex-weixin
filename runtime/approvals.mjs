@@ -66,7 +66,7 @@ export class ApprovalQueue {
       if (this.#closed) { this.codex.respond(id, decision(method, params.permissions, false)); return; }
       let code;
       do { code = String(randomInt(100000, 1000000)); } while (this.job.approvals.some(item => item.code === code));
-      const record = { code, ...approvalDescription(method, params), status: 'queued', createdAt: Date.now() };
+      const record = { code, ...approvalDescription(method, params), lifetime: method === 'item/permissions/requestApproval' ? 'turn' : 'request', status: 'queued', createdAt: Date.now() };
       const pending = { id, method, permissions: params.permissions, record, code };
       this.job.approvals.push(record); this.#queue.push(pending);
       await this.persist();
@@ -80,7 +80,7 @@ export class ApprovalQueue {
     pending.record.status = 'notifying'; this.changed(this.busy); await this.persist();
     const title = redactApproval(this.job.text || '微信媒体任务', 70).replace(/\s+/gu, ' ');
     const scope = pending.record.scope.length > 260 ? pending.record.scope.slice(0, 260) + '…（更多范围见任务记录）' : pending.record.scope;
-    const detail = [pending.record.summary, scope ? pending.record.scopeLabel + '：' + scope : '', '任务：' + title, '命令与权限详情可在插件「任务记录」查看。'].filter(Boolean).join('\n');
+    const detail = [pending.record.summary, scope ? pending.record.scopeLabel + '：' + scope : '', pending.record.lifetime === 'turn' ? '授权期限：仅本轮任务。' : '授权期限：仅本次操作。', '任务：' + title, '命令与权限详情可在插件「任务记录」查看。'].filter(Boolean).join('\n');
     // Network I/O stays outside the decision lane: an early reply must not wait
     // behind the HTTP acknowledgement for its own approval prompt.
     void this.deliver(`任务等待批准\n${detail}\n\n回复 /approve ${pending.code} 或 /reject ${pending.code}，两分钟内有效。`, { timeout: 8000 }).then(
@@ -137,7 +137,7 @@ export function recordAutoReview(job, params) {
   job.approvals ||= [];
   let record = job.approvals.find(item => item.reviewId === params.reviewId);
   if (!record) { record = { reviewId: params.reviewId, type: 'Codex 自动审查', createdAt: params.startedAtMs || Date.now() }; job.approvals.push(record); }
-  record.status = status; record.summary = redactApproval(params.review.rationale || 'Codex 正在审查额外操作', 240);
+  record.status = status; record.summary = redactApproval(params.review.rationale || approvalLabels[status], 240);
   if (status !== 'auto_reviewing') record.finishedAt = params.completedAtMs || Date.now();
 }
 

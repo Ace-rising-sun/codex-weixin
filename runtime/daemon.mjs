@@ -228,8 +228,9 @@ function permissionsStatus() {
   return { desired, actual, status, error: permissionError || null, workspace: current?.settings.workspace || conversationWorkspace() };
 }
 async function configuredThread(codex, snapshot, threadId) {
+  if (loadedThread === threadId && appliedPermissions?.threadId === threadId && samePermissions(snapshot, appliedPermissions) && appliedPermissions.workspace === snapshot.workspace && !permissionError) return { response: { thread: { id: threadId } }, actual: appliedPermissions };
   let result;
-  try { result = await configureThreadPermissions(codex, snapshot, threadId); }
+  try { result = await configureThreadPermissions(codex, snapshot, threadId, loadedThread === threadId); }
   catch (error) { appliedPermissions = null; permissionError = safeError(error); throw error; }
   const { response, actual } = result;
   const id = response.thread.id;

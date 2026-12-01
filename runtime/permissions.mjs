@@ -59,7 +59,12 @@ export function permissionSummary(value) {
   return sandboxLabels[value.sandbox] + ' · ' + (value.sandbox === 'danger-full-access' ? '无需沙箱审批' : reviewerLabels[value.approvalsReviewer]);
 }
 
-export async function configureThreadPermissions(codex, settings, threadId) {
+export async function configureThreadPermissions(codex, settings, threadId, loaded = false) {
+  const matches = response => { try { verifiedPermissions(response, settings, response.thread.id); return true; } catch { return false; } };
+  if (threadId && loaded) {
+    const response = await codex.updateThreadSettings(threadId, { cwd: settings.workspace, model: settings.model, ...permissionPolicy(settings) }, matches);
+    return { response, actual: verifiedPermissions(response, settings, threadId) };
+  }
   let response = await codex.request(threadId ? 'thread/resume' : 'thread/start', {
     ...(threadId ? { threadId, excludeTurns: true } : { serviceName: 'codex-weixin' }),
     cwd: settings.workspace, model: settings.model, ...threadPermissions(settings),
@@ -72,12 +77,11 @@ export async function configureThreadPermissions(codex, settings, threadId) {
     // A loaded thread can retain its settings when resumed. Update through the
     // settings API, then read the live thread back; no model turn is submitted.
     try {
-      await codex.request('thread/settings/update', { threadId: id, cwd: settings.workspace, model: settings.model, ...permissionPolicy(settings) });
+      response = await codex.updateThreadSettings(id, { cwd: settings.workspace, model: settings.model, ...permissionPolicy(settings) }, matches);
     } catch (updateError) {
       if (updateError.writerBusy) throw updateError;
       throw Object.assign(new Error('Codex 未确认权限更新，尚未提交任务。请升级 Codex，或检查组织权限策略后重新应用。'), { permissionFailure: true });
     }
-    response = await codex.request('thread/resume', { threadId: id, excludeTurns: true });
     actual = verifiedPermissions(response, settings, id);
   }
   return { response, actual };
