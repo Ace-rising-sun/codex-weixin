@@ -7,7 +7,7 @@ const html = await readFile(new URL('../runtime/settings.html', import.meta.url)
 const script = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].at(-1)[1];
 const logic = script.slice(script.indexOf('function values()'), script.indexOf('function render(data)'));
 const fields = vm.runInNewContext('(' + script.match(/const fields=(\{[^\n]+\});/)[1] + ')');
-const defaults = { workspace: '/example/project', model: 'example-model', effort: 'high', sandbox: 'workspace-write', approvalsReviewer: 'user', persona: '', timeoutMinutes: 0, messageMode: 'immediate', maxMediaMb: 20, memoryDirectory: '/example/memory', memoryCapacity: 100, autoMemory: false, progressMode: 'concise' };
+const defaults = { workspace: '/example/project', model: 'example-model', effort: 'high', sandbox: 'workspace-write', approvalsReviewer: 'user', persona: '', timeoutMinutes: 0, messageMode: 'immediate', maxMediaMb: 20, memoryDirectory: '/example/memory', memoryCapacity: 100, autoMemory: false };
 function fixture() {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(match => [match[1], { value: '', checked: false, hidden: false, disabled: false, textContent: '', dataset: {} }]));
   const radios = selector => selector.includes('permission-sandbox') ? ['read-only','workspace-write','danger-full-access'].map(value => ({ value })) : ['user','auto_review'].map(value => ({ value }));
@@ -47,12 +47,4 @@ test('full access removes contradictory review choices and failed verification i
   assert.equal(f.get('permission-phase').textContent, '未应用');
   assert.equal(f.get('permission-feedback').textContent, '权限未确认');
   assert.match(f.get('permission-actual').textContent, /尚未取得/);
-});
-
-
-test('progress mode uses the shared save/discard flow and stays separate from permission changes', () => {
-  const f=fixture();assert.equal(f.get('progress-mode').value,'concise');
-  f.get('progress-mode').value='final';f.context.updateForm();assert.equal(f.get('save').disabled,false);assert.equal(f.context.values().progressMode,'final');
-  f.context.foregroundBusy=true;f.context.updateForm();assert.equal(f.get('save').disabled,true);
-  f.context.fill({...defaults});assert.equal(f.get('progress-mode').value,'concise');
 });
