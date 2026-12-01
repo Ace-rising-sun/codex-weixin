@@ -38,9 +38,11 @@ test('reasoning, raw scripts, directives and final answers never become progress
 });
 
 test('progress failure is durable, not retried, and never changes execution status', async t => {
-  let attempts=0; const f=fixture(t,{client:{send:async()=>{attempts++;throw Error('unknown');}}});
-  f.at(20000);await f.progress.refresh();assert.equal(f.job.progress.status,'unknown');
-  f.at(200000);await f.progress.refresh();assert.equal(attempts,1);assert.equal(f.job.status,'running');
+  for (const rejected of [false,true]) {
+    let attempts=0; const f=fixture(t,{client:{send:async()=>{attempts++;throw Object.assign(Error('send failed'),{apiRejected:rejected});}}});
+    f.at(20000);await f.progress.refresh();assert.equal(f.job.progress.status,rejected?'rejected':'unknown');
+    f.at(200000);await f.progress.refresh();assert.equal(attempts,1);assert.equal(f.job.status,'running');
+  }
 });
 
 test('slow progress coalesces and is cancelled before final delivery without blocking execution', async t => {

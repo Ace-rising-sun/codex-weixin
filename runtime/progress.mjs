@@ -122,10 +122,14 @@ export class TaskProgress {
       Object.assign(this.job.progress, { status: 'accepted', updatedAt: this.now() });
       this.lastPhase = phase; this.lastSentAt = this.now(); this.sent++;
       await this.persist();
-    } catch {
+    } catch (error) {
       this.disabled = true;
-      if (this.job.progress?.status === 'sending') { this.job.progress.status = 'unknown'; await this.persist().catch(() => {}); }
-      if (!this.closed) this.onError('阶段进度投递未确认，已停止本轮进度推送；任务与最终结果继续。');
+      if (this.job.progress?.status === 'sending') {
+        this.job.progress.status = error.apiRejected ? 'rejected' : 'unknown';
+        this.job.progress.updatedAt = this.now();
+        await this.persist().catch(() => {});
+      }
+      if (!this.closed) this.onError('阶段进度未能确认回传，已停止本轮进度推送；任务与最终结果继续。');
     }
   }
   close() {
