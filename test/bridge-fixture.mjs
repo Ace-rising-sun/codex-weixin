@@ -88,7 +88,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     };
     active = { turn, threadId, finish };
     if (['approval-task','double-approval-task'].includes(message.params.input[0].text)) {
-      finishApproval = finish; outstandingApprovals.clear();
+      finishApproval = process.env.TEST_HOLD_APPROVAL_FINISH ? () => { timer=setInterval(()=>{if(existsSync(process.env.TEST_FINISH+message.params.clientUserMessageId))finish();},20); } : finish; outstandingApprovals.clear();
       for (const id of message.params.input[0].text === 'double-approval-task' ? [900,901] : [900]) {
         outstandingApprovals.add(id);
         send({ id, method:'item/commandExecution/requestApproval',params:{threadId,turnId:turn,reason:'读取项目依赖信息 '+id,cwd:process.cwd(),command:'fixture command with token=fixture-sensitive-value'} });
@@ -163,7 +163,6 @@ globalThis.fetch = async (url, request) => {
   if (url.includes('sendmessage')) {
     const text = body.msg.item_list[0]?.text_item?.text || '';
     await appendFile(process.env.TEST_SENT, JSON.stringify(body.msg) + '\\n');
-    if(text.startsWith('处理中 ·')&&process.env.TEST_HOLD_PROGRESS) { while(true){try{await access(process.env.TEST_RELEASE);break;}catch{await delay(20,undefined,{signal:request.signal});}} }
     if(text.startsWith('任务等待批准')&&process.env.TEST_FAIL_APPROVAL_PROMPT)throw new Error('approval delivery unknown');
     if (text.startsWith('已接收') && !receipts++ && process.env.TEST_HOLD_RECEIPT) {
       while (true) {
@@ -183,7 +182,7 @@ globalThis.fetch = async (url, request) => {
   let child, logs = '';
   function start() { child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, daemon], {
     env: { ...process.env, CODEX_WEIXIN_HOME: home, CODEX_WEIXIN_CODEX: fake, TEST_INCOMING: incomingFile, TEST_SENT: sentFile, TEST_CALLS: callsFile, TEST_RELEASE: releaseFile,
-      TEST_ACTIVITY:activityFile,TEST_PROGRESS_EVENTS:options.progressEvents?'1':'',TEST_HOLD_PROGRESS:options.holdProgress?'1':'',TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
+      TEST_ACTIVITY:activityFile,TEST_HOLD_APPROVAL_FINISH:options.holdApprovalFinish?'1':'',TEST_PROGRESS_EVENTS:options.progressEvents?'1':'',TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   child.stderr.on('data', bytes => { logs += bytes; }); }

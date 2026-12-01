@@ -45,9 +45,6 @@ test('incoming ignores outbound and groups and identifies unsupported media', ()
 test('settings validate path, model, sandbox and timeout', async () => {
   const valid = { ...defaults, workspace: tmpdir() };
   assert.equal(defaults.sandbox, 'read-only');
-  assert.equal(defaults.progressMode, 'concise');
-  assert.equal((await validateSettings({...valid,progressMode:'final'})).progressMode,'final');
-  await assert.rejects(validateSettings({...valid,progressMode:'invalid'}));
   assert.equal((await validateSettings(valid)).timeoutMinutes, 0);
   assert.equal((await validateSettings({ ...valid, sandbox: 'danger-full-access' })).sandbox, 'danger-full-access');
   for (const value of [{ timeoutMinutes: -1 }, { timeoutMinutes: 1.5 }, { model: 'bad model' }, { sandbox: 'invalid' }, { workspace: 'relative' }, { persona: 'a'.repeat(4001) }]) await assert.rejects(validateSettings({ ...valid, ...value }));
