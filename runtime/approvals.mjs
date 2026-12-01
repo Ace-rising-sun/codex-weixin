@@ -69,6 +69,9 @@ export class ApprovalQueue {
       const record = { code, ...approvalDescription(method, params), lifetime: method === 'item/permissions/requestApproval' ? 'turn' : 'request', status: 'queued', createdAt: Date.now() };
       const pending = { id, method, permissions: params.permissions, record, code };
       this.job.approvals.push(record); this.#queue.push(pending);
+      // Admission already blocks the task, even while its first durable write
+      // is pending. Status queries and typing must observe that same boundary.
+      this.changed(this.busy);
       await this.persist();
       await this.#advance();
     });
