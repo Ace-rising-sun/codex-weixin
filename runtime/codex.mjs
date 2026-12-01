@@ -51,7 +51,7 @@ export class Codex {
     });
 
     this.ready = this.request('initialize', {
-      clientInfo: { name: 'codex_weixin', title: 'Codex Weixin', version: '0.7.3' },
+      clientInfo: { name: 'codex_weixin', title: 'Codex Weixin', version: '0.7.4' },
       capabilities: { experimentalApi: true },
     }).then(() => this.#write({ method: 'initialized' }));
   }

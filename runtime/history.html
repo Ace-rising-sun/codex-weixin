@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>微信会话历史</title>
   <style>
+html{scrollbar-gutter:stable}
+
     :root { color-scheme: light dark; font: 14px/1.6 system-ui, sans-serif; }
     body { margin: 0; color: var(--color-text-primary, CanvasText); background: transparent; }
     main { max-width: 840px; margin: auto; padding: 26px 24px; }
@@ -40,6 +42,7 @@
   <div id="list"></div>
   <p id="empty" hidden></p>
 </main>
+<script id="app-layout"></script>
 <script>
   const element = id => document.getElementById(id);
   const pending = new Map();
@@ -148,9 +151,10 @@
   element('search').addEventListener('input', render);
   (async () => {
     try {
-      const initialized = await request('ui/initialize', { appInfo: { name: 'weixin-history', version: '0.7.3' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
+      await request('ui/initialize', { appInfo: { name: 'weixin-history', version: '0.7.4' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
       window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
-window.connectAppView(initialized.hostContext);
+const stopSizeUpdates=observeAppContentSize(document.querySelector('main'),height=>window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/size-changed',params:{height}},'*'));
+window.addEventListener('pagehide',stopSizeUpdates,{once:true});
       await refresh();
     } catch (error) { element('notice').textContent = error.message; }
   })();
