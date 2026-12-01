@@ -28,13 +28,13 @@ test('queued tasks continue after active turn and interruption targets current t
   await until(s=>s.current?.title==='first');
   input.push(incoming('2','second'));await writeFile(messages,JSON.stringify(input));
   let value=await until(s=>s.tasks.length===2&&s.tasks.every(x=>x.delivery==='sent'));
-  assert.deepEqual(value.tasks.map(x=>x.result),['result second','result first']);
+  assert.deepEqual(value.tasks.map(x=>x.result.split('\n\n⏱ 耗时：')[0]),['result second','result first']);
   assert.deepEqual(value.account,{userId:'owner',botId:'bot'});
   assert.equal(Object.hasOwn(value.account,'token'),false);
   input.push(incoming('3','third'));await writeFile(messages,JSON.stringify(input));
   await until(s=>s.current?.title==='third');await call(dir,'stop');
   value=await until(s=>s.tasks[0]?.delivery==='sent'&&!s.busy);
-  assert.equal(value.tasks[0].result,'本轮任务已停止。');
+  assert.equal(value.tasks[0].result.split('\n\n⏱ 耗时：')[0],'本轮任务已停止。');
   const sent=(await readFile(outbox,'utf8')).trim().split('\n').map(JSON.parse);
   assert.ok(sent.every(x=>x.to_user_id==='owner'));assert.ok(!sent.some(x=>JSON.stringify(x).includes('must ignore')));
   const disk=JSON.parse(await readFile(join(dir,'state.json')));assert.equal(disk.cursor,'4');

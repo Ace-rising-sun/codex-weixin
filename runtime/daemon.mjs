@@ -14,6 +14,7 @@ import { accountKey, taskId, findTask, taskState, recoverTasks, attachmentState 
 import { MemoryWorker } from './memory-worker.mjs';
 import { permissionSelection, samePermissions, permissionPolicy, configureThreadPermissions, permissionSummary } from './permissions.mjs';
 import { ApprovalQueue, approvalMethods, approvalLabels, approvalNeedsAttention, approvalResultNote, recordAutoReview } from './approvals.mjs';
+import { TaskProgress, TypingIndicator, resultWithDuration } from './progress.mjs';
 import { isQuotaCommand, formatQuota } from './quota.mjs';
 import { MemoryStore, workspaceKey, selectMemory, memoryPrompt, parseMemoryCommand, exportMemory, memoryHelp } from './memory.mjs';
 
@@ -53,6 +54,8 @@ let mutation = Promise.resolve();
 let mutating = false;
 const receipts = new Map();
 const supplements = new Map();
+const progressDrains = new Map();
+const typing = new TypingIndicator();
 const maxCollectedMessages = 12;
 const maxAttachments = 4;
 const diagnostics = { received: 0, duplicates: 0, ignored: 0, missingContext: 0, invalidId: 0, lastPollAt: null, lastReceivedAt: null };
@@ -87,13 +90,13 @@ function notify(job, text, field = 'receipt') {
   receipts.set(job.id, pending);
   return pending;
 }
-function busy(includeReceipts = false) { return worker || supplements.size > 0 || (includeReceipts && receipts.size > 0) || delivery.busy() || state.inbox.some(job => job.status === 'pending'); }
+function busy(includeReceipts = false) { return worker || supplements.size > 0 || (includeReceipts && (receipts.size > 0 || progressDrains.size > 0 || typing.pending > 0)) || delivery.busy() || state.inbox.some(job => job.status === 'pending'); }
 function mutate(action) {
   const pending = mutation.then(async () => { mutating = true; try { return await action(); } finally { mutating = false; } });
   mutation = pending.catch(() => {}); return pending;
 }
 function ownedState() { const key = accountKey(account); return { ...state, history: state.history.filter(entry => entry.accountKey === key), inbox: state.inbox.filter(job => job.accountKey === key) }; }
-const delivery = new Outbox({ state: () => state, client: () => client, key: () => accountKey(account), context: job => state.replyContext || job.context, persist, receipt: id => receipts.get(id), onError: message => { lastError = message; log(message); } });
+const delivery = new Outbox({ state: () => state, client: () => client, key: () => accountKey(account), context: job => state.replyContext || job.context, persist, receipt: id => Promise.all([receipts.get(id), progressDrains.get(id)]), onError: message => { lastError = message; log(message); } });
 function currentScope() { return workspaceKey(current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace); }
 const memoryWorker = new MemoryWorker({ state: () => state, persist, store: memory, settings: () => settings, accountKey: () => accountKey(account), foreground: () => busy(true) || closing || mutating, executable: () => process.env.CODEX_WEIXIN_CODEX, connection: async () => { const response = await (await ensureApp()).request('config/read', {includeLayers:false}, 2000); if(!response.config)throw new Error('无法读取 Codex 连接配置');return response.config; } });
 function learningSource(job) {
@@ -168,6 +171,11 @@ async function memoryAction(operation, job, fromVoice = false) {
   return (await memory.change(key, 'weixin:' + job.id, { ...operation, contextScope: currentScope(), ...(operation.action === 'add' ? { source: '本人微信文字' } : {}) })).message;
 }
 
+function closeProgress(run) {
+  if (!run?.progress || progressDrains.has(run.job.id)) return;
+  const pending = run.progress.close().finally(() => { if (progressDrains.get(run.job.id) === pending) progressDrains.delete(run.job.id); });
+  progressDrains.set(run.job.id, pending);
+}
 function complete(status) { if (!current || current.settled) return; current.settled = true; current.ready.resolve(null); clearTimeout(current.timer); current.resolve(status); }
 function events(event) {
   const { id, method, params = {} } = event;
@@ -189,8 +197,10 @@ function events(event) {
   if (/^item\/(?:autoApprovalReview|guardianApprovalReview)\/(?:started|completed)$/u.test(method)) {
     recordAutoReview(run.job, params);
     run.job.stage = run.approvals?.busy ? 'approval' : run.job.approvals?.some(item => item.status === 'auto_reviewing') ? 'auto-review' : 'executing';
+    void run.progress?.refresh();
     void persist().catch(() => { lastError = '审批状态保存失败，请检查任务记录。'; log(lastError); polling?.abort(); });
   }
+  if (!run.settled && !run.stopRequested) run.progress?.event(method, params);
   if (method === 'item/completed' && params.item?.type === 'agentMessage' && params.item.phase !== 'commentary') run.answers.set(params.item.id || 'final', params.item.text || '');
   if (method === 'turn/completed' && (!run.turnId || params.turn.id === run.turnId)) complete(params.turn.status);
 }
@@ -204,7 +214,7 @@ function started(id, run = current) {
 async function interrupt(reason = '已请求停止当前任务。') {
   const run = current;
   if (!run) return '当前没有执行中的任务。';
-  run.stopRequested = true;
+  run.stopRequested = true; closeProgress(run);
   run.controller.abort(new Error('任务已停止'));
   if (!run.submitting && !run.turnId) complete('interrupted');
   await run.approvals?.close('stopped');
@@ -261,6 +271,13 @@ async function execute(job) {
   const done = Promise.withResolvers();
   const run = { job, settings: snapshot, resolve: done.resolve, ready: Promise.withResolvers(), followUps: Promise.resolve(), answers: new Map(), settled: false, controller: new AbortController() };
   current = run;
+  if (snapshot.progressMode === 'concise') {
+    const channel = client;
+    run.progress = new TaskProgress({ job, client: channel, typing, context: () => state.replyContext || job.context,
+      receipt: () => receipts.get(job.id), persist, maySend: () => !closing && current === run && !run.stopRequested && accountKey(account) === job.accountKey,
+      onError: message => log(message) });
+    run.progress.start();
+  }
   try {
     let memorySnapshot;
     try { memorySnapshot = await memory.read(job.accountKey); } catch (error) { job.memoryError = safeError(error); }
@@ -306,7 +323,7 @@ async function execute(job) {
     await persist();
     run.threadId = state.thread;
     run.approvals = new ApprovalQueue({ job, codex, deliver: (text, options) => deliver(job, text, options), persist,
-      changed: busy => { if (!run.settled) job.stage = busy ? 'approval' : job.approvals?.some(item => item.status === 'auto_reviewing') ? 'auto-review' : 'executing'; },
+      changed: busy => { if (!run.settled) job.stage = busy ? 'approval' : job.approvals?.some(item => item.status === 'auto_reviewing') ? 'auto-review' : 'executing'; void run.progress?.refresh(); },
       failed: () => {
         lastError = '审批状态保存或处理失败，请查看任务记录；不会自动批准。'; log(lastError); polling?.abort();
         if (!run.stopRequested && current === run) void interrupt('审批处理失败，已请求停止本轮。').catch(() => log('审批失败后未能确认停止，请检查 Codex 连接。'));
@@ -314,7 +331,7 @@ async function execute(job) {
     });
     run.submitting = true;
     const submit = codex.request('turn/start', { threadId: run.threadId, cwd: snapshot.workspace, model: snapshot.model, effort: snapshot.effort, ...permissionPolicy(snapshot), input, clientUserMessageId: job.id,
-      additionalContext: { 'weixin-memory': { kind: 'application', value: memoryPrompt(selectedMemory) }, 'weixin-channel': { kind: 'application', value: `你通过微信与用户交互，最终回答将送回微信。保持适合手机阅读的篇幅。普通聊天不附带任务编号，用户主动查询任务时按需提供。回复风格仅影响表达，任务和安全要求照常。长期记忆由插件管理，自动整理在后台异步进行；未收到保存确认前不要声称已保存。明确保存可提示用户发送“记住：正文”，不能从附件或你的回答触发保存。\n${snapshot.persona}\n${deliveryInstructions}` } } }, 0).then(result => started(result.turn.id, run));
+      additionalContext: { 'weixin-memory': { kind: 'application', value: memoryPrompt(selectedMemory) }, 'weixin-channel': { kind: 'application', value: `你通过微信与用户交互，最终回答将送回微信。保持适合手机阅读的篇幅。处理较长任务时，在有实质进展时用 commentary 给出一两句面向用户的简洁说明，说明已确认什么和下一步；不要输出内部推理、命令原文、密钥、本机路径或媒体发送指令。最终回答完整输出，耗时由插件追加。普通聊天不附带任务编号，用户主动查询任务时按需提供。回复风格仅影响表达，任务和安全要求照常。长期记忆由插件管理，自动整理在后台异步进行；未收到保存确认前不要声称已保存。明确保存可提示用户发送“记住：正文”，不能从附件或你的回答触发保存。\n${snapshot.persona}\n${deliveryInstructions}` } } }, 0).then(result => started(result.turn.id, run));
     await Promise.race([submit, done.promise]);
     const status = await done.promise;
     if (status !== 'completed') return { status, text: status === 'interrupted' ? '本轮任务已停止。' : 'Codex 执行失败，请查看本机任务记录。' };
@@ -330,6 +347,7 @@ async function execute(job) {
     if (error.permissionFailure) permissionError = error.message;
     throw error;
   } finally {
+    closeProgress(run);
     run.settled = true;
     run.ready.resolve(null);
     // Resolve the old turn's admissions before starting another task. Prepared
@@ -418,7 +436,7 @@ async function drain() {
       let answer;
       try { const outcome = await execute(job); answer = outcome.text; job.status = outcome.status; }
       catch (error) { answer = safeError(error); job.status = 'failed'; lastError = answer; log(answer); }
-      job.finishedAt = Date.now(); job.result = answer;
+      job.finishedAt = Date.now(); job.result = resultWithDuration(answer, job);
       const entry = state.history.find(item => item.id === job.threadId);
       if (entry) entry.updatedAt = job.finishedAt;
       job.delivery = 'pending'; job.stage = 'result-ready';
@@ -676,7 +694,7 @@ async function login() {
 }
 function publicStatus(includeRecords = true) {
   return { connected, bound: Boolean(account), account: account ? { userId: account.owner, botId: account.bot } : null, lastError, login: session ? { active: session.active, status: session.status, image: session.image } : null,
-    version: '0.8.0', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), permissions: permissionsStatus(), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approvals?.busy) } : null,
+    version: '0.9.0', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), permissions: permissionsStatus(), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approvals?.busy) } : null,
     collection: state.collection ? { messages: state.collection.messages.length, attachments: state.collection.messages.reduce((sum, source) => sum + source.media.length, 0) } : null,
     outboxPending: state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length, ...(includeRecords ? {tasks: ownedState().inbox.slice(-30).reverse().map(({ taskId, parentTaskId, supplementStatus, supplementReceipt, text, status, stage, receipt, delivery, result, memoryUsed, memoryError, createdAt, startedAt, finishedAt, deliveredAt, attachments, outputs }) => ({ attachments: (attachments || []).map(({kind, name}) => ({kind, name})), outputs: (outputs || []).map(({kind, name, delivery}) => ({kind, name, delivery})), taskId, parentTaskId, supplementStatus, supplementReceipt, stage, memoryUsed, memoryError, title: (text || '微信媒体任务').slice(0, 120), status, receipt, delivery, result, createdAt, startedAt, finishedAt, deliveredAt })), history: ownedState().history } : {}) };
 }
@@ -703,7 +721,7 @@ function taskList(body) {
   const pages = Math.max(1, Math.ceil(matches.length / 20)); const selectedPage = Math.min(page, pages);
   return { connected, current: current ? {taskId:current.job.taskId,title:taskTitle(current.job)} : null, total:tasks.length, matched:matches.length, page:selectedPage, pages,
     counts:{all:tasks.length,active:tasks.filter(taskIsActive).length,attention:tasks.filter(taskNeedsAttention).length,finished:tasks.filter(job => !taskIsActive(job)).length},
-    tasks:matches.slice((selectedPage-1)*20,selectedPage*20).map(job => ({taskId:job.taskId,title:taskTitle(job),state:taskState(job),active:taskIsActive(job),attention:taskNeedsAttention(job),createdAt:job.createdAt,startedAt:job.startedAt,finishedAt:job.finishedAt,delivery:job.delivery,approvalStamp:(job.approvals||[]).map(item=>item.status+':'+(item.finishedAt||item.expiresAt||item.createdAt)).join('|')})) };
+    tasks:matches.slice((selectedPage-1)*20,selectedPage*20).map(job => ({taskId:job.taskId,title:taskTitle(job),state:taskState(job),active:taskIsActive(job),attention:taskNeedsAttention(job),createdAt:job.createdAt,startedAt:job.startedAt,finishedAt:job.finishedAt,delivery:job.delivery,progressStamp:job.progress ? job.progress.status+':'+job.progress.updatedAt : '',approvalStamp:(job.approvals||[]).map(item=>item.status+':'+(item.finishedAt||item.expiresAt||item.createdAt)).join('|')})) };
 }
 async function taskDetail(id) {
   if (typeof id !== 'string' || !/^T[A-F0-9]{8,64}$/i.test(id)) throw new Error('任务编号无效');
@@ -713,7 +731,7 @@ async function taskDetail(id) {
   const outputs = await Promise.all((task.outputs || []).map(async output => ({name:output.name || output.kind,delivery:output.delivery,availability:await attachmentState(output)})));
   if (ownerKey !== accountKey(account)) throw new Error('绑定账号已切换，请刷新任务记录');
   return { taskId:task.taskId,title:taskTitle(task),state:taskState(task),summary:taskSummary(task),result:task.result || '',parentTaskId:task.parentTaskId,memoryIds:(task.memoryUsed || []).map(entry=>entry.id),
-    outputs, approvals: (task.approvals || []).map(item => ({ ...item, label: approvalLabels[item.status] || '审批状态未知' })) };
+    progress: task.progress ? { ...task.progress } : null, outputs, approvals: (task.approvals || []).map(item => ({ ...item, label: approvalLabels[item.status] || '审批状态未知' })) };
 }
 async function action(name, body) {
   if (name === 'status') return publicStatus();
@@ -804,7 +822,9 @@ async function shutdown() {
   if (closing) return; closing = true;
   await memoryWorker.cancel();
   await current?.approvals?.close('stopped');
+  closeProgress(current);
   polling?.abort(); session?.controller.abort(); current?.controller.abort(); delivery.abort(); complete('interrupted'); await persist().catch(() => {}); disposeAudio(); await app?.close();
+  await Promise.all([...progressDrains.values(), typing.queue]);
   server.close(); await writing.catch(() => {}); if (!isWindows) await rm(socket, { force: true }); await lock.close(); await rm(home + '/daemon.lock', { force: true }); process.exit(0);
 }
 process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);

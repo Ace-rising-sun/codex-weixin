@@ -34,6 +34,16 @@ function queue(t, extra = {}) {
   return { approval, job, replies, prompts, snapshots, request };
 }
 
+test('approval admission updates task state before its first slow durable write', async t => {
+  const held = Promise.withResolvers(); let writes = 0, phase = 'executing';
+  const f = queue(t, { persist: async () => { if (++writes === 1) await held.promise; }, changed: busy => { phase = busy ? 'approval' : 'executing'; } });
+  const pending = f.request(1);
+  try {
+    await until(() => f.approval.busy);
+    assert.equal(phase, 'approval'); assert.equal(f.prompts.length, 0);
+  } finally { held.resolve(); await pending; }
+});
+
 test('concurrent manual approvals are queued and each code answers only its own request', async t => {
   const f = queue(t);
   await Promise.all([f.request(1), f.request(2, 'item/permissions/requestApproval')]);

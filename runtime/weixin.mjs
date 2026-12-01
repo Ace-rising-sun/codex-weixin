@@ -21,8 +21,9 @@ export function parseResponse(text) {
 }
 export class Weixin {
   pollTimeout = 40000;
+  typingTickets = new Map();
   constructor(account = {}, fetcher = fetch, onSend) { this.account = account; this.fetcher = fetcher; this.onSend = onSend; }
-  async call(path, body, { timeout = 40000, origin, signal, authenticated = true } = {}) {
+  async call(path, body, { timeout = 40000, origin, signal, authenticated = true, allowEmpty = false } = {}) {
     const headers = { 'Content-Type': 'application/json', 'iLink-App-Id': 'bot', 'iLink-App-ClientVersion': String(clientVersion), 'AuthorizationType': 'ilink_bot_token', 'X-WECHAT-UIN': Buffer.from(String(randomBytes(4).readUInt32BE())).toString('base64') };
     if (authenticated) {
       if (!this.account.token) throw new Error('请先扫码连接微信');
@@ -31,7 +32,8 @@ export class Weixin {
     }
     const response = await this.fetcher(trustedOrigin(origin || this.account.baseurl || 'https://ilinkai.weixin.qq.com') + path, { method: body === undefined ? 'GET' : 'POST', headers, body: body === undefined ? undefined : JSON.stringify(body), redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeout)]) : AbortSignal.timeout(timeout) });
     if (!response.ok) throw Object.assign(new Error(`微信接口 HTTP ${response.status}`), { code: response.status });
-    const result = parseResponse(await response.text());
+    const text = await response.text();
+    const result = allowEmpty && !text.trim() ? {} : parseResponse(text);
     const code = result.errcode || result.ret;
     if (code) throw Object.assign(new Error(`微信接口返回错误 ${code}`), { code, apiRejected: true });
     return result;
@@ -53,6 +55,18 @@ export class Weixin {
       if (!signal?.aborted && error.name === 'TimeoutError') return { msgs: [] };
       throw error;
     }
+  }
+  async typingTicket(recipient, context) {
+    const cached = this.typingTickets.get(recipient);
+    if (cached?.expiresAt > Date.now()) return cached.ticket;
+    const result = await this.call('/ilink/bot/getconfig', { ilink_user_id: recipient, context_token: context }, { timeout: 2500 });
+    const ticket = result.ret === 0 && typeof result.typing_ticket === 'string' && result.typing_ticket.length <= 16384 ? result.typing_ticket : '';
+    // A missing ticket is optional capability, not a channel failure.
+    this.typingTickets.set(recipient, { ticket, expiresAt: Date.now() + (ticket ? 20 * 3600000 : 300000) });
+    return ticket;
+  }
+  async setTyping(recipient, ticket, active) {
+    await this.call('/ilink/bot/sendtyping', { ilink_user_id: recipient, typing_ticket: ticket, status: active ? 1 : 2 }, { timeout: 2500, allowEmpty: true });
   }
   async sendItem(recipient, context, item, signal, timeout) {
     if (!context) throw new Error('当前聊天缺少回复凭证，请重新发送消息');

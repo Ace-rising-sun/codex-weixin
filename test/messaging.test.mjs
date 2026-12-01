@@ -15,7 +15,8 @@ test('ordinary receipts and results omit task ids while explicit task lookup rem
   await f.push('hello');
   const done = await f.until(s => !s.busy && s.tasks[0]?.delivery === 'sent');
   const texts = (await f.sent()).map(message => message.item_list[0].text_item.text);
-  assert.deepEqual(texts, ['已接收，Codex 正在处理。', 'first answer\n\nsecond answer']);
+  assert.deepEqual(texts.map(text=>text.split('\n\n⏱ 耗时：')[0]), ['已接收，Codex 正在处理。', 'first answer\n\nsecond answer']);
+  assert.match(texts[1], /⏱ 耗时：/);
   await f.command('/tasks', /任务列表 1\/1/);
   const list = (await f.sent()).map(message => message.item_list[0].text_item.text).find(text => text.startsWith('任务列表')) ;
   const discovered = list.match(/\bT[0-9A-F]{8,64}\b/)[0];
@@ -113,7 +114,7 @@ test('uint64 tasks and commands survive duplicate delivery, idle polls and a blo
   await f.release();
   const done = await f.until(s => s.tasks.length === 2 && !s.busy && s.tasks.every(job => job.delivery === 'sent'));
   assert.equal(done.tasks.find(job => job.title === 'first').receipt, 'unknown');
-  assert.ok(done.tasks.every(job => job.result === 'first answer\n\nsecond answer'));
+  assert.ok(done.tasks.every(job => job.result.split('\n\n⏱ 耗时：')[0] === 'first answer\n\nsecond answer'));
   assert.ok(done.tasks.every(job => job.startedAt >= job.createdAt && job.deliveredAt >= job.finishedAt));
   assert.deepEqual((await f.disk()).inbox.map(job => job.id), ['18446744073709551610', '18446744073709551611']);
   const calls = (await f.calls()).filter(call => call.method === 'turn/start');
