@@ -200,7 +200,7 @@ test('stopping a later execution does not cancel or reorder the earlier slow res
   const stopped = await f.until(s=>s.tasks[0]?.status==='interrupted');
   assert.equal(stopped.tasks[1].delivery,'sending');
   await f.release(); await f.until(finished);
-  const results = (await f.sent()).filter(message=>text(message).startsWith('first answer') || text(message)==='本轮任务已停止。');
+  const results = (await f.sent()).filter(message=>text(message).startsWith('first answer') || text(message).startsWith('本轮任务已停止。'));
   assert.equal(results.length,2);
   assert.match(text(results[1]),/本轮任务已停止/);
   assert.equal((await f.calls()).filter(call=>call.method==='turn/interrupt').length,1);

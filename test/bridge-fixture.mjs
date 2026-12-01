@@ -13,10 +13,11 @@ export async function fixture(t, options = {}) {
   const incomingFile = join(home, 'messages.json');
   const sentFile = join(home, 'sent.jsonl');
   const callsFile = join(home, 'calls.jsonl');
+  const activityFile = join(home, 'activity.jsonl');
   const releaseFile = join(home, 'release');
   await mkdir(join(home,'media'), {recursive:true});
   const artifact = join(home, 'media', 'artifact.txt'); await writeFile(artifact, 'prepared attachment');
-  await Promise.all([writeFile(incomingFile, ''), writeFile(sentFile, ''), writeFile(callsFile, '')]);
+  await Promise.all([writeFile(incomingFile, ''), writeFile(sentFile, ''), writeFile(callsFile, ''), writeFile(activityFile, '')]);
   await writeFile(join(home, 'account.json'), JSON.stringify({ token: 'fixture', owner: 'owner', bot: 'bot' }));
   await writeFile(join(home, 'settings.json'), JSON.stringify({ workspace: home, ...(options.settings || {}) }));
   if (options.state) await writeFile(join(home, 'state.json'), JSON.stringify(typeof options.state === 'function' ? await options.state(home) : options.state));
@@ -76,6 +77,7 @@ createInterface({ input: process.stdin }).on('line', line => {
     const threadId = message.params.threadId;
     result = { turn: { id: turn } };
     event('turn/started', { threadId, turn: { id: turn } });
+    if(process.env.TEST_PROGRESS_EVENTS)event('item/completed',{threadId,turnId:turn,item:{type:'agentMessage',phase:'commentary',text:'已定位到问题，正在核对验证结果。'}});
     approvalDeclined = false;
     const finish = () => {
       clearInterval(timer); active = null;
@@ -142,6 +144,8 @@ globalThis.fetch = async (url, request) => {
     return new Response('', { headers: { 'x-encrypted-param': 'download' } });
   }
   const body = JSON.parse(request.body);
+  if (url.includes('getconfig')) { await appendFile(process.env.TEST_ACTIVITY,JSON.stringify({method:'getconfig',body})+'\\n'); return Response.json({ret:0,typing_ticket:'fixture-ticket'}); }
+  if (url.includes('sendtyping')) { await appendFile(process.env.TEST_ACTIVITY,JSON.stringify({method:'sendtyping',body})+'\\n'); return Response.json({ret:0}); }
   if (url.includes('getuploadurl')) return Response.json({ ret: 0, upload_full_url: 'https://novac2c.cdn.weixin.qq.com/c2c/upload' });
   if (url.includes('getupdates')) {
     if (process.env.TEST_STALE_POLL && !polls++) {
@@ -159,6 +163,7 @@ globalThis.fetch = async (url, request) => {
   if (url.includes('sendmessage')) {
     const text = body.msg.item_list[0]?.text_item?.text || '';
     await appendFile(process.env.TEST_SENT, JSON.stringify(body.msg) + '\\n');
+    if(text.startsWith('处理中 ·')&&process.env.TEST_HOLD_PROGRESS) { while(true){try{await access(process.env.TEST_RELEASE);break;}catch{await delay(20,undefined,{signal:request.signal});}} }
     if(text.startsWith('任务等待批准')&&process.env.TEST_FAIL_APPROVAL_PROMPT)throw new Error('approval delivery unknown');
     if (text.startsWith('已接收') && !receipts++ && process.env.TEST_HOLD_RECEIPT) {
       while (true) {
@@ -178,7 +183,7 @@ globalThis.fetch = async (url, request) => {
   let child, logs = '';
   function start() { child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, daemon], {
     env: { ...process.env, CODEX_WEIXIN_HOME: home, CODEX_WEIXIN_CODEX: fake, TEST_INCOMING: incomingFile, TEST_SENT: sentFile, TEST_CALLS: callsFile, TEST_RELEASE: releaseFile,
-      TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
+      TEST_ACTIVITY:activityFile,TEST_PROGRESS_EVENTS:options.progressEvents?'1':'',TEST_HOLD_PROGRESS:options.holdProgress?'1':'',TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   child.stderr.on('data', bytes => { logs += bytes; }); }
@@ -200,7 +205,7 @@ globalThis.fetch = async (url, request) => {
     throw new Error('Fixture did not reach expected state: ' + logs);
   }
   await until(() => true);
-  return { home, status, until, calls: () => lines(callsFile), sent: () => lines(sentFile), disk: async () => JSON.parse(await readFile(join(home, 'state.json'), 'utf8')),
+  return { home, status, until, calls: () => lines(callsFile), activity: () => lines(activityFile), sent: () => lines(sentFile), disk: async () => JSON.parse(await readFile(join(home, 'state.json'), 'utf8')),
     release: () => writeFile(releaseFile, ''),
     finishTurn: id => writeFile(join(home, 'finish-' + id), ''),
     async restart(nextAccount) { const exited = new Promise(resolve => child.once('exit', resolve)); child.kill('SIGKILL'); await exited; if(nextAccount) { messages.length=0; await writeFile(incomingFile,''); await writeFile(join(home,'account.json'),JSON.stringify(nextAccount)); } start(); await until(() => true); },

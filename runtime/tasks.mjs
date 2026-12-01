@@ -49,6 +49,7 @@ export function recoverTasks(state, key) {
     for (const approval of job.approvals || []) {
       if (['queued', 'notifying', 'waiting', 'auto_reviewing'].includes(approval.status)) { approval.status = 'stopped'; approval.finishedAt = Date.now(); }
     }
+    if (job.progress?.status === 'sending') job.progress.status = 'unknown';
     if (job.receipt === 'sending') job.receipt = 'unknown';
     if (job.supplementReceipt === 'sending') job.supplementReceipt = 'unknown';
     if (job.delivery === 'sending' || (job.status !== 'supplement' && job.result && !job.delivery)) job.delivery = 'unknown';

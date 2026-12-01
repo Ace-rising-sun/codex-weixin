@@ -45,6 +45,9 @@ test('incoming ignores outbound and groups and identifies unsupported media', ()
 test('settings validate path, model, sandbox and timeout', async () => {
   const valid = { ...defaults, workspace: tmpdir() };
   assert.equal(defaults.sandbox, 'read-only');
+  assert.equal(defaults.progressMode, 'concise');
+  assert.equal((await validateSettings({...valid,progressMode:'final'})).progressMode,'final');
+  await assert.rejects(validateSettings({...valid,progressMode:'invalid'}));
   assert.equal((await validateSettings(valid)).timeoutMinutes, 0);
   assert.equal((await validateSettings({ ...valid, sandbox: 'danger-full-access' })).sandbox, 'danger-full-access');
   for (const value of [{ timeoutMinutes: -1 }, { timeoutMinutes: 1.5 }, { model: 'bad model' }, { sandbox: 'invalid' }, { workspace: 'relative' }, { persona: 'a'.repeat(4001) }]) await assert.rejects(validateSettings({ ...valid, ...value }));
@@ -139,4 +142,24 @@ test('only explicit business errors are rejected; HTTP and transport failures st
     assert.equal(submissions.at(-1).status, scenario.expected, JSON.stringify(scenario));
     assert.ok(submissions.at(-1).finishedAt >= submissions[0].submittedAt);
   }
+});
+
+
+test('typing uses per-client cached tickets, authenticated fixed endpoints and no message submission', async () => {
+  const requests=[];
+  const client=new Weixin({token:'fixture'},async(url,request)=>{requests.push({url,body:JSON.parse(request.body),headers:request.headers});return Response.json(url.includes('getconfig')?{ret:0,typing_ticket:'fixture-ticket'}:{ret:0});});
+  const ticket=await client.typingTicket('owner','fixture-context');assert.equal(ticket,'fixture-ticket');assert.equal(await client.typingTicket('owner','next-context'),ticket);
+  await client.setTyping('owner',ticket,true);await client.setTyping('owner',ticket,false);
+  assert.equal(requests.length,3);assert.ok(requests.every(r=>r.headers.Authorization==='Bearer fixture'));
+  assert.equal(requests[0].body.context_token,'fixture-context');assert.deepEqual(requests.slice(1).map(r=>r.body.status),[1,2]);assert.ok(requests.every(r=>!r.url.includes('sendmessage')));
+  const missing=new Weixin({token:'fixture'},async()=>Response.json({ret:0}));assert.equal(await missing.typingTicket('owner','context'),'');
+  const other=new Weixin({token:'fixture'},async()=>Response.json({ret:0,typing_ticket:'other-ticket'}));assert.equal(await other.typingTicket('owner','context'),'other-ticket');
+});
+
+
+test('typing accepts an empty successful response but still rejects explicit business errors', async () => {
+  const empty=new Weixin({token:'fixture'},async()=>new Response(''));
+  await empty.setTyping('owner','fixture-ticket',true);
+  const rejected=new Weixin({token:'fixture'},async()=>Response.json({ret:-1}));
+  await assert.rejects(rejected.setTyping('owner','fixture-ticket',true),error=>error.apiRejected===true);
 });
