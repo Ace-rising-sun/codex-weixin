@@ -1,0 +1,23 @@
+import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+import { Codex } from '../runtime/codex.mjs';
+import { configureThreadPermissions } from '../runtime/permissions.mjs';
+
+// The caller must supply its isolated CODEX_HOME. No authentication or model
+// turn is needed: a synthetic history item makes the local thread resumable.
+export async function verifyCodexPermissions(executable, directory) {
+  await mkdir(directory, { recursive: true });
+  const app = new Codex({ executable, directory, onEvent() {}, onExit() {} });
+  try {
+    await app.ready;
+    let threadId;
+    for (const [sandbox, approvalsReviewer] of [['workspace-write','user'], ['workspace-write','auto_review'], ['read-only','auto_review'], ['danger-full-access','auto_review'], ['read-only','user']]) {
+      const { response, actual } = await configureThreadPermissions(app, { workspace: directory, model: 'gpt-6.2-sol', sandbox, approvalsReviewer }, threadId);
+      assert.equal(actual.sandbox, sandbox);
+      assert.equal(actual.approvalsReviewer, approvalsReviewer);
+      if (!threadId) await app.request('thread/inject_items', { threadId: response.thread.id, items: [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Synthetic local permission configuration check. No model turn requested.' }] }] });
+      threadId = response.thread.id;
+    }
+    console.log('真实 Codex 权限升降、审批者切换、旧会话恢复和实际值回读通过；未提交模型任务。');
+  } finally { await app.close(); }
+}

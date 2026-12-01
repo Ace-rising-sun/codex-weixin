@@ -35,16 +35,37 @@ if(process.argv.includes('exec')){
 }
 const send = message => console.log(JSON.stringify(message));
 const event = (method, params) => send({ method, params });
-let counter = 0, timer, finishApproval, active;
+let counter = 0, timer, finishApproval, active, approvalDeclined = false;
+const outstandingApprovals = new Set();
+const threadSettings = new Map();
 process.stdin.on('end', () => process.exit(0));
 createInterface({ input: process.stdin }).on('line', line => {
   const message = JSON.parse(line);
   if (message.id === undefined) return;
-  if (message.id === 900 && !message.method) { if (finishApproval) finishApproval(); return; }
   appendFileSync(process.env.TEST_CALLS, JSON.stringify(message) + '\\n');
+  if ([900,901].includes(message.id) && !message.method) {
+    if (message.result?.decision !== 'accept') approvalDeclined = true;
+    outstandingApprovals.delete(message.id); if (!outstandingApprovals.size && finishApproval) finishApproval(); return;
+  }
   let result = {};
   if(message.method==='config/read')result={config:{model_provider:'openai'}};
-  if (message.method === 'thread/start') result = { thread: { id: '10000000-0000-0000-0000-' + String(++counter).padStart(12, '0') } };
+  if (['thread/start','thread/resume'].includes(message.method)) {
+    const p = message.params;
+    const id=p.threadId || '10000000-0000-0000-0000-' + String(++counter).padStart(12, '0');
+    const previous=threadSettings.get(id);
+    result = previous && (process.env.TEST_RETAIN_RESUME || !p.sandbox) ? previous : { thread: {id}, cwd:p.cwd,
+      approvalsReviewer:p.approvalsReviewer,approvalPolicy:p.approvalPolicy,
+      sandbox:{type:({'read-only':'readOnly','workspace-write':'workspaceWrite','danger-full-access':'dangerFullAccess'})[p.sandbox],networkAccess:false} };
+    threadSettings.set(id,result);
+    if(process.env.TEST_WRONG_REVIEWER)result={...result,approvalsReviewer:'user'};
+  }
+  if(message.method==='thread/settings/update') {
+    const p=message.params;threadSettings.set(p.threadId,{thread:{id:p.threadId},cwd:p.cwd,approvalsReviewer:p.approvalsReviewer,approvalPolicy:p.approvalPolicy,sandbox:p.sandboxPolicy});
+  }
+  if (message.method === 'account/rateLimits/read') {
+    if (process.env.TEST_FAIL_QUOTA) { send({id:message.id,error:{code:-32000,message:'quota unavailable'}}); return; }
+    result={rateLimits:{primary:{usedPercent:20,windowDurationMins:300},secondary:{usedPercent:25,windowDurationMins:10080,resetsAt:1900000000},credits:{balance:'12.50'}}};
+  }
   if (message.method === 'thread/resume' && message.params.threadId.startsWith('dead')) {
     send({ id: message.id, error: { code: -32600, message: 'active writer' } }); return;
   }
@@ -54,15 +75,27 @@ createInterface({ input: process.stdin }).on('line', line => {
     const threadId = message.params.threadId;
     result = { turn: { id: turn } };
     event('turn/started', { threadId, turn: { id: turn } });
+    approvalDeclined = false;
     const finish = () => {
       clearInterval(timer); active = null;
       event('item/completed', { threadId, turnId: turn, item: { id: turn + '-comment', type: 'agentMessage', phase: 'commentary', text: 'hidden progress' } });
-      event('item/completed', { threadId, turnId: turn, item: { id: turn + '-a', type: 'agentMessage', text: process.env.TEST_MODEL_MEMORY_TEXT || 'first answer' + (process.env.TEST_DISTINCT_ANSWERS ? ' ' + message.params.input[0].text : '') } });
+      event('item/completed', { threadId, turnId: turn, item: { id: turn + '-a', type: 'agentMessage', text: approvalDeclined ? '所请求的操作未获批准，未执行该操作。' : process.env.TEST_MODEL_MEMORY_TEXT || 'first answer' + (process.env.TEST_DISTINCT_ANSWERS ? ' ' + message.params.input[0].text : '') } });
       event('item/completed', { threadId, turnId: turn, item: { id: turn + '-b', type: 'agentMessage', text: 'second answer' + (process.env.TEST_ATTACHMENT && message.params.input[0].text === 'attachment-task' ? '\\nWEIXIN_MEDIA: ' + JSON.stringify({ path: process.env.TEST_ARTIFACT, kind: 'file' }) : '') } });
       event('turn/completed', { threadId, turn: { id: turn, status: 'completed' } });
     };
     active = { turn, threadId, finish };
-    if (message.params.input[0].text === 'approval-task') { finishApproval = finish; send({ id: 900, method: 'item/commandExecution/requestApproval', params: { threadId, turnId: turn, command: 'fixture command' } }); }
+    if (['approval-task','double-approval-task'].includes(message.params.input[0].text)) {
+      finishApproval = finish; outstandingApprovals.clear();
+      for (const id of message.params.input[0].text === 'double-approval-task' ? [900,901] : [900]) {
+        outstandingApprovals.add(id);
+        send({ id, method:'item/commandExecution/requestApproval',params:{threadId,turnId:turn,reason:'读取项目依赖信息 '+id,cwd:process.cwd(),command:'fixture command with token=fixture-sensitive-value'} });
+      }
+    }
+    else if(message.params.input[0].text === 'auto-review-task') {
+      event('item/autoApprovalReview/started',{threadId,turnId:turn,reviewId:'review-'+turn,review:{status:'inProgress'}});
+      event('item/autoApprovalReview/completed',{threadId,turnId:turn,reviewId:'review-'+turn,review:{status:'denied',rationale:'超出本次任务授权'}});
+      timer=setTimeout(finish,Number(process.env.TEST_TURN_DELAY));
+    }
     else if (process.env.TEST_HOLD_TURN && message.params.input[0].text.startsWith('hold-')) timer = setInterval(() => { if (existsSync(process.env.TEST_FINISH + message.params.clientUserMessageId)) finish(); }, 20);
     else timer = setTimeout(finish, Number(process.env.TEST_TURN_DELAY));
   }
@@ -125,6 +158,7 @@ globalThis.fetch = async (url, request) => {
   if (url.includes('sendmessage')) {
     const text = body.msg.item_list[0]?.text_item?.text || '';
     await appendFile(process.env.TEST_SENT, JSON.stringify(body.msg) + '\\n');
+    if(text.startsWith('任务等待批准')&&process.env.TEST_FAIL_APPROVAL_PROMPT)throw new Error('approval delivery unknown');
     if (text.startsWith('已接收') && !receipts++ && process.env.TEST_HOLD_RECEIPT) {
       while (true) {
         try { await access(process.env.TEST_RELEASE); break; }
@@ -143,7 +177,7 @@ globalThis.fetch = async (url, request) => {
   let child, logs = '';
   function start() { child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, daemon], {
     env: { ...process.env, CODEX_WEIXIN_HOME: home, CODEX_WEIXIN_CODEX: fake, TEST_INCOMING: incomingFile, TEST_SENT: sentFile, TEST_CALLS: callsFile, TEST_RELEASE: releaseFile,
-      TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
+      TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   child.stderr.on('data', bytes => { logs += bytes; }); }

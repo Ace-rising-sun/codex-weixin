@@ -12,6 +12,9 @@ import { Weixin, incoming, trustedOrigin } from './weixin.mjs';
 import { Outbox, queueResult } from './outbox.mjs';
 import { accountKey, taskId, findTask, taskState, recoverTasks, attachmentState } from './tasks.mjs';
 import { MemoryWorker } from './memory-worker.mjs';
+import { permissionSelection, samePermissions, permissionPolicy, configureThreadPermissions, permissionSummary } from './permissions.mjs';
+import { ApprovalQueue, approvalMethods, approvalLabels, approvalNeedsAttention, approvalResultNote, recordAutoReview } from './approvals.mjs';
+import { isQuotaCommand, formatQuota } from './quota.mjs';
 import { MemoryStore, workspaceKey, selectMemory, memoryPrompt, parseMemoryCommand, exportMemory, memoryHelp } from './memory.mjs';
 
 process.umask(0o077);
@@ -40,6 +43,9 @@ let worker = false;
 let current = null;
 let app = null;
 let loadedThread = null;
+let appliedPermissions = null;
+let permissionApplying = null;
+let permissionError = '';
 let connected = false;
 let lastError = '';
 let closing = false;
@@ -50,7 +56,6 @@ const supplements = new Map();
 const maxCollectedMessages = 12;
 const maxAttachments = 4;
 const diagnostics = { received: 0, duplicates: 0, ignored: 0, missingContext: 0, invalidId: 0, lastPollAt: null, lastReceivedAt: null };
-const approvalMethods = new Set(['item/commandExecution/requestApproval', 'item/fileChange/requestApproval', 'item/permissions/requestApproval']);
 function log(message) { console.error(new Date().toISOString(), message); }
 function createClient(binding) {
   const key = accountKey(binding);
@@ -65,7 +70,7 @@ function createClient(binding) {
     if (submission.status !== 'sending') log('微信回传 ' + JSON.stringify(submission));
   });
 }
-function safeError(error) { return error.memoryFailure ? error.message : error.mediaFailure ? error.message : error.writerBusy ? '该 Codex 会话正由桌面端占用，请释放后重发，或发送 /new 开始新会话。' : error.code ? `微信接口错误 ${error.code}` : error.message?.startsWith('Codex') ? error.message : '操作失败，请在设置里查看连接状态。'; }
+function safeError(error) { return error.permissionFailure || error.memoryFailure || error.mediaFailure ? error.message : error.writerBusy ? '该 Codex 会话正由桌面端占用，请释放后重发，或发送 /new 开始新会话。' : error.code ? `微信接口错误 ${error.code}` : error.message?.startsWith('Codex') ? error.message : '操作失败，请在设置里查看连接状态。'; }
 async function deliver(job, text, options) { await client.send(job.sender, state.replyContext || job.context, text, options); }
 function notify(job, text, field = 'receipt') {
   // Receipt I/O must not hold the receive/mutation lane or delay model execution.
@@ -163,31 +168,29 @@ async function memoryAction(operation, job, fromVoice = false) {
   return (await memory.change(key, 'weixin:' + job.id, { ...operation, contextScope: currentScope(), ...(operation.action === 'add' ? { source: '本人微信文字' } : {}) })).message;
 }
 
-function complete(status) { if (!current || current.settled) return; current.settled = true; current.ready.resolve(null); clearTimeout(current.timer); clearTimeout(current.approval?.timer); current.resolve(status); }
-function decline(pending) {
-  if (pending.method === 'item/permissions/requestApproval') app.respond(pending.id, { permissions: {}, scope: 'turn' });
-  else app.respond(pending.id, { decision: 'decline' });
-}
+function complete(status) { if (!current || current.settled) return; current.settled = true; current.ready.resolve(null); clearTimeout(current.timer); current.resolve(status); }
 function events(event) {
   const { id, method, params = {} } = event;
   const run = current;
   if (id !== undefined) {
-    if (!run || params.threadId !== run.threadId || (params.turnId && run.turnId && params.turnId !== run.turnId) || run.stopRequested || !approvalMethods.has(method) || run.approval) {
-      if (approvalMethods.has(method)) decline({ id, method });
+    if (!run || params.threadId !== run.threadId || (params.turnId && run.turnId && params.turnId !== run.turnId) || run.stopRequested || !approvalMethods.has(method) || !run.approvals) {
+      if (approvalMethods.has(method)) app.respond(id, method === 'item/permissions/requestApproval' ? { permissions: {}, scope: 'turn' } : { decision: 'decline' });
       else if (method === 'item/tool/requestUserInput') app.respond(id, { answers: {} });
       else app.reject(id);
       return;
     }
-    const pending = { id, method, permissions: params.permissions, code: String(randomInt(100000, 1000000)) };
-    run.approval = pending; run.job.stage = 'approval'; void persist().catch(() => { lastError = '本机状态保存失败，消息处理已暂停。'; log(lastError); polling?.abort(); });
-    pending.timer = setTimeout(() => { if (run.approval === pending) { decline(pending); run.approval = null; run.job.stage = 'executing'; void persist().catch(() => { lastError = '本机状态保存失败，消息处理已暂停。'; log(lastError); polling?.abort(); }); } }, 120000);
-    const detail = String(params.command || params.reason || 'Codex 请求一次权限').slice(0, 700);
-    void deliver(run.job, `任务等待批准\n${detail}\n\n回复 /approve ${pending.code} 或 /reject ${pending.code}，两分钟内有效。`).catch(() => { if (run.approval === pending) { clearTimeout(pending.timer); decline(pending); run.approval = null; } });
+    void run.approvals.enqueue({ id, method, params }).catch(() => {});
     return;
   }
   if (!run || params.threadId !== run.threadId) return;
+  if (method === 'serverRequest/resolved') { void run.approvals?.resolved(params.requestId).catch(() => {}); return; }
   if (method === 'turn/started') started(params.turn.id);
   if (run.turnId && params.turnId && run.turnId !== params.turnId) return;
+  if (/^item\/(?:autoApprovalReview|guardianApprovalReview)\/(?:started|completed)$/u.test(method)) {
+    recordAutoReview(run.job, params);
+    run.job.stage = run.approvals?.busy ? 'approval' : run.job.approvals?.some(item => item.status === 'auto_reviewing') ? 'auto-review' : 'executing';
+    void persist().catch(() => { lastError = '审批状态保存失败，请检查任务记录。'; log(lastError); polling?.abort(); });
+  }
   if (method === 'item/completed' && params.item?.type === 'agentMessage' && params.item.phase !== 'commentary') run.answers.set(params.item.id || 'final', params.item.text || '');
   if (method === 'turn/completed' && (!run.turnId || params.turn.id === run.turnId)) complete(params.turn.status);
 }
@@ -199,23 +202,59 @@ function started(id, run = current) {
   if (run.stopRequested) void interrupt().catch(error => { lastError = safeError(error); log(lastError); });
 }
 async function interrupt(reason = '已请求停止当前任务。') {
-  if (!current) return '当前没有执行中的任务。';
-  current.stopRequested = true;
-  current.controller.abort(new Error('任务已停止'));
-  if (!current.submitting && !current.turnId) complete('interrupted');
-  if (current.approval) { const pending = current.approval; clearTimeout(pending.timer); current.approval = null; current.job.stage = 'executing'; decline(pending); }
-  if (current.turnId && !current.settled) await app.request('turn/interrupt', { threadId: current.threadId, turnId: current.turnId });
+  const run = current;
+  if (!run) return '当前没有执行中的任务。';
+  run.stopRequested = true;
+  run.controller.abort(new Error('任务已停止'));
+  if (!run.submitting && !run.turnId) complete('interrupted');
+  await run.approvals?.close('stopped');
+  if (run.turnId && !run.settled) await run.codex.request('turn/interrupt', { threadId: run.threadId, turnId: run.turnId });
   return reason;
 }
 async function ensureApp() {
   if (!app) {
-    const instance = new Codex({ executable: process.env.CODEX_WEIXIN_CODEX, directory: settings.workspace, onEvent: events, onExit() { if (app === instance) { complete('failed'); app = null; loadedThread = null; } } });
+    const instance = new Codex({ executable: process.env.CODEX_WEIXIN_CODEX, directory: settings.workspace, onEvent(event) { if (app === instance) events(event); }, onExit() { if (app === instance) { complete('failed'); app = null; loadedThread = null; appliedPermissions = null; } } });
     app = instance;
   }
   await app.ready;
   return app;
 }
+function conversationWorkspace() { return state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace; }
+function permissionsStatus() {
+  const desired = permissionSelection(settings);
+  const actual = current?.permissions || (appliedPermissions?.threadId === state.thread ? appliedPermissions : null);
+  const matches = samePermissions(desired, actual);
+  const status = permissionError ? 'error' : permissionApplying ? 'applying' : matches ? 'applied' : current || worker ? 'pending' : state.thread ? 'unverified' : 'saved';
+  return { desired, actual, status, error: permissionError || null, workspace: current?.settings.workspace || conversationWorkspace() };
+}
+async function configuredThread(codex, snapshot, threadId) {
+  let result;
+  try { result = await configureThreadPermissions(codex, snapshot, threadId); }
+  catch (error) { appliedPermissions = null; permissionError = safeError(error); throw error; }
+  const { response, actual } = result;
+  const id = response.thread.id;
+  if (app !== codex) throw Object.assign(new Error('Codex 连接已更换，权限尚未确认。'), { permissionFailure: true });
+  appliedPermissions = actual; permissionError = ''; loadedThread = id;
+  return { response, actual };
+}
+async function applyPermissionsIfIdle() {
+  if (permissionApplying) return permissionApplying;
+  if (!account || !state.thread || current || worker || closing || permissionError) return;
+  const thread = state.thread;
+  const snapshot = { ...settings, workspace: conversationWorkspace() };
+  if (appliedPermissions?.threadId === thread && samePermissions(snapshot, appliedPermissions) && !permissionError) return;
+  permissionApplying = (async () => {
+    try {
+      const codex = await ensureApp();
+      if (current || worker || state.thread !== thread || closing) return;
+      await configuredThread(codex, snapshot, thread);
+    } catch (error) { permissionError = safeError(error); }
+    finally { permissionApplying = null; }
+  })();
+  return permissionApplying;
+}
 async function execute(job) {
+  if (permissionApplying) await permissionApplying;
   const selected = ownedState().history.find(entry => entry.id === state.thread);
   const snapshot = { ...settings, workspace: selected?.workspace || settings.workspace };
   const done = Promise.withResolvers();
@@ -240,6 +279,7 @@ async function execute(job) {
       return { status: 'completed', text };
     }
     const voiceText = !job.batch && !job.text.trim() && job.media?.length === 1 ? job.attachments.find(item => item.kind === 'voice')?.transcript : null;
+    if (voiceText && isQuotaCommand(voiceText.trim())) { job.localOperation = true; return { status: 'completed', text: await queryQuota() }; }
     const operation = voiceText ? parseMemoryCommand(voiceText) : null;
     if (operation) { job.memoryOperation = operation; return { status: 'completed', text: await mutate(() => memoryAction(operation, job, true)) }; }
     const query = [job.text, ...job.attachments.filter(item => item.kind === 'voice').map(item => item.transcript || '')].join('\n');
@@ -248,14 +288,10 @@ async function execute(job) {
     await persist();
     const codex = await ensureApp();
     run.codex = codex;
-    const approvalPolicy = snapshot.sandbox === 'danger-full-access' ? 'never' : 'on-request';
-    if (state.thread && loadedThread !== state.thread) {
-      await codex.request('thread/resume', { threadId: state.thread, cwd: snapshot.workspace, model: snapshot.model, sandbox: snapshot.sandbox, approvalPolicy, excludeTurns: true });
-      loadedThread = state.thread;
-    }
+    const { response, actual } = await configuredThread(codex, snapshot, state.thread);
+    run.permissions = actual;
     if (!state.thread) {
-      const result = await codex.request('thread/start', { cwd: snapshot.workspace, model: snapshot.model, sandbox: snapshot.sandbox, approvalPolicy, serviceName: 'codex-weixin' });
-      state.thread = result.thread.id;
+      state.thread = response.thread.id;
       state.history.unshift({ id: state.thread, title: (job.text || '微信媒体任务').slice(0, 80), createdAt: Date.now(), workspace: snapshot.workspace, accountKey: job.accountKey });
       state.history = state.history.slice(0, 200); loadedThread = state.thread; await persist();
     }
@@ -268,8 +304,15 @@ async function execute(job) {
     }
     await persist();
     run.threadId = state.thread;
+    run.approvals = new ApprovalQueue({ job, codex, deliver: (text, options) => deliver(job, text, options), persist,
+      changed: busy => { if (!run.settled) job.stage = busy ? 'approval' : job.approvals?.some(item => item.status === 'auto_reviewing') ? 'auto-review' : 'executing'; },
+      failed: () => {
+        lastError = '审批状态保存或处理失败，请查看任务记录；不会自动批准。'; log(lastError); polling?.abort();
+        if (!run.stopRequested && current === run) void interrupt('审批处理失败，已请求停止本轮。').catch(() => log('审批失败后未能确认停止，请检查 Codex 连接。'));
+      },
+    });
     run.submitting = true;
-    const submit = codex.request('turn/start', { threadId: run.threadId, model: snapshot.model, effort: snapshot.effort, approvalPolicy, sandboxPolicy: snapshot.sandbox === 'danger-full-access' ? { type: 'dangerFullAccess' } : undefined, input, clientUserMessageId: job.id,
+    const submit = codex.request('turn/start', { threadId: run.threadId, cwd: snapshot.workspace, model: snapshot.model, effort: snapshot.effort, ...permissionPolicy(snapshot), input, clientUserMessageId: job.id,
       additionalContext: { 'weixin-memory': { kind: 'application', value: memoryPrompt(selectedMemory) }, 'weixin-channel': { kind: 'application', value: `你通过微信与用户交互，最终回答将送回微信。保持适合手机阅读的篇幅。普通聊天不附带任务编号，用户主动查询任务时按需提供。回复风格仅影响表达，任务和安全要求照常。长期记忆由插件管理，自动整理在后台异步进行；未收到保存确认前不要声称已保存。明确保存可提示用户发送“记住：正文”，不能从附件或你的回答触发保存。\n${snapshot.persona}\n${deliveryInstructions}` } } }, 0).then(result => started(result.turn.id, run));
     await Promise.race([submit, done.promise]);
     const status = await done.promise;
@@ -279,10 +322,11 @@ async function execute(job) {
     const prepared = await prepareOutput(answer || '任务已完成。', job, snapshot, run.controller.signal);
     job.outputs = prepared.outputs;
     job.mediaErrors = [...(job.inputErrors || []), ...prepared.errors];
-    const notes = [...job.mediaErrors.map(message => `附件提示：${message}`), ...(job.memoryError ? [`记忆提示：${job.memoryError}；本轮继续执行。`] : [])].join('\n');
+    const notes = [...job.mediaErrors.map(message => `附件提示：${message}`), ...(job.memoryError ? [`记忆提示：${job.memoryError}；本轮继续执行。`] : []), approvalResultNote(job)].filter(Boolean).join('\n');
     return { status: run.stopRequested ? 'interrupted' : 'completed', text: [prepared.text, notes].filter(Boolean).join('\n\n') || '附件已准备。' };
   } catch (error) {
     if (run.stopRequested) return { status: 'interrupted', text: '本轮任务已停止。' };
+    if (error.permissionFailure) permissionError = error.message;
     throw error;
   } finally {
     run.settled = true;
@@ -291,7 +335,7 @@ async function execute(job) {
     // follow-ups can then safely join the normal queue without overtaking it.
     await run.followUps;
     clearTimeout(run.timer);
-    if (run.approval) { clearTimeout(run.approval.timer); try { decline(run.approval); } catch {} }
+    await run.approvals?.close(run.stopRequested ? 'stopped' : 'finished');
     current = null;
   }
 }
@@ -310,6 +354,7 @@ async function supplement(run, job) {
     await persist();
     if (job.inputErrors.length && !job.text.trim() && !job.attachments.length) return finish('rejected', '未能读取这条补充的附件，请核对后重新发送。');
     const voiceText = !job.text.trim() && job.media?.length === 1 ? job.attachments.find(item => item.kind === 'voice')?.transcript : null;
+    if (voiceText && isQuotaCommand(voiceText.trim())) { job.localOperation = true; return finish('local', await queryQuota()); }
     const operation = voiceText ? parseMemoryCommand(voiceText) : null;
     if (operation) {
       job.memoryOperation = operation;
@@ -382,7 +427,7 @@ async function drain() {
       try { await queueLearning(job); } catch { log('后台记忆整理排队失败，前台任务结果已保存。'); }
     }
   } catch (error) { lastError = '本机状态保存失败，消息处理已暂停。'; log(lastError); polling?.abort(); }
-  finally { worker = false; memoryWorker.kick(); }
+  finally { worker = false; await applyPermissionsIfIdle(); memoryWorker.kick(); }
 }
 function taskSummary(task) {
   if (task.status === 'supplement') return `${taskState(task)}\n原任务：${task.parentTaskId}\n接收回执：${task.receipt === 'sent' ? '已提交发送' : task.receipt === 'sending' ? '发送中' : '投递未确认'}\n补充确认：${({ sent: '已提交发送', sending: '发送中', unknown: '投递未确认' })[task.supplementReceipt] || '尚未发送'}`;
@@ -393,9 +438,16 @@ function taskSummary(task) {
   const text = parts ? parts.some(part => part.delivery === 'unknown') ? '投递未确认' : parts.every(part => part.delivery === 'sent') ? '已提交发送' : '等待或正在回传' : ({ sent: '已提交发送', partial: '已提交发送', unknown: '投递未确认', pending: '等待回传', sending: '回传中' })[task.delivery] || '尚未回传';
   return `${taskState(task)}\n文字：${text}` + (latest ? `\n最近一次明确重发：${labels[latest.status]}` : '');
 }
+async function queryQuota() {
+  try { return formatQuota(await (await ensureApp()).request('account/rateLimits/read', {})); }
+  catch { return '本次额度查询失败，未获取实时数据。请检查 Codex 登录和连接后，再发送 /quota；不会用历史余额代替。'; }
+}
 async function controlMessage(job) {
   const text = job.text.trim();
-  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/tasks [页码] 查看最近任务编号\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/collect 开始暂存材料\n/analyze [问题] 整批提交独立任务\n/discard 清空并结束收集\n/memory 查看记忆命令\n/stop 停止当前任务\n/new 开始新会话\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
+  if (isQuotaCommand(text) && !job.media?.length) {
+    return queryQuota();
+  }
+  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/quota 查询当前 Codex 额度\n/tasks [页码] 查看最近任务编号\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/collect 开始暂存材料\n/analyze [问题] 整批提交独立任务\n/discard 清空并结束收集\n/memory 查看记忆命令\n/stop 停止当前任务\n/new 开始新会话\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
   const memoryCommand = parseMemoryCommand(text);
   if (memoryCommand) return memoryAction(memoryCommand, job);
   if (text === '/collect') {
@@ -437,14 +489,14 @@ async function controlMessage(job) {
     }
     return `${task.taskId} · ${taskSummary(task)}\n${task.result}\n` + (task.outputs || []).map((output,index) => `附件 ${index + 1} ${output.name || output.kind}：${available[index]}；原状态 ${output.delivery}`).join('\n') + (available.length ? `\n重发附件：/result ${task.taskId} attachments [编号]` : '');
   }
-  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model}\n消息处理 ${settings.messageMode === 'steer' ? '运行中补充' : '逐条处理'}\n正在执行 ${current ? '是' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n${state.collection ? `暂存 ${state.collection.messages.length}/${maxCollectedMessages} 条，发 /analyze 提交或 /discard 清空\n` : ''}时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}\n任务编号与列表：/tasks`;
+  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model}\n权限 ${permissionSummary(permissionsStatus().actual || permissionSelection(settings))}${permissionsStatus().status !== 'applied' ? '（' + ({pending:'下轮生效',saved:'新会话创建时核对',unverified:'尚未核对',applying:'应用中',error:'应用未成功'})[permissionsStatus().status] + '）' : ''}\n消息处理 ${settings.messageMode === 'steer' ? '运行中补充' : '逐条处理'}\n正在执行 ${current ? '是' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n${state.collection ? `暂存 ${state.collection.messages.length}/${maxCollectedMessages} 条，发 /analyze 提交或 /discard 清空\n` : ''}时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}\n任务编号与列表：/tasks`;
   if (text === '/stop') return current ? interrupt() : delivery.busy() ? '当前没有执行中的任务，已生成的结果仍按顺序回传。' : '当前没有执行中的任务。';
   if (text === '/new') {
     await memoryWorker.cancel();
     if (state.collection?.messages.length) return '请先用 /analyze 提交暂存材料，或 /discard 清空，再开始新会话。';
     if (busy()) return '请先等待执行和排队任务结束（包含结果回传），再开始新会话。/stop 只停止当前任务。';
     if (loadedThread && app) { await app.request('thread/unsubscribe', { threadId: loadedThread }); loadedThread = null; }
-    state.thread = null; delete state.collection; await persist(); return '已开始新会话，下一条任务使用新的上下文。';
+    state.thread = null; appliedPermissions = null; permissionError = ''; delete state.collection; await persist(); return '已开始新会话，下一条任务使用新的上下文。';
   }
   const list = text.match(/^\/(?:list|history)(?:\s+(.*))?$/);
   if (list) {
@@ -477,18 +529,13 @@ async function controlMessage(job) {
     const codex = await ensureApp();
     if (loadedThread) { await codex.request('thread/unsubscribe', { threadId: loadedThread }); loadedThread = null; }
     // Keep the old selection if resume fails (deleted thread or another active writer).
-    await codex.request('thread/resume', { threadId: target.id, cwd: workspace, model: settings.model, sandbox: settings.sandbox, approvalPolicy: settings.sandbox === 'danger-full-access' ? 'never' : 'on-request', excludeTurns: true });
+    await configuredThread(codex, { ...settings, workspace }, target.id);
     loadedThread = target.id; state.thread = target.id; delete state.collection;
     return `已切换到：${target.title}\n工作目录 ${workspace}\n后续消息将继续此会话。`;
   }
   const match = text.match(/^\/(approve|reject)\s+(\d{6})$/);
   if (match) {
-    const pending = current?.approval;
-    if (!pending || pending.code !== match[2]) return '批准码无效或已过期。';
-    clearTimeout(pending.timer); current.approval = null; current.job.stage = 'executing';
-    const accept = match[1] === 'approve';
-    app.respond(pending.id, pending.method === 'item/permissions/requestApproval' ? { permissions: accept ? pending.permissions || {} : {}, scope: 'turn' } : { decision: accept ? 'accept' : 'decline' });
-    return accept ? '已批准本次请求。' : '已拒绝本次请求。';
+    return current?.approvals ? current.approvals.respond(match[2], match[1] === 'approve') : '批准码无效或已过期。';
   }
   if (/^\/[a-z]+(?:\s|$)/i.test(text)) return '未知命令或格式不正确，请发送 /help。';
   return null;
@@ -628,7 +675,7 @@ async function login() {
 }
 function publicStatus(includeRecords = true) {
   return { connected, bound: Boolean(account), account: account ? { userId: account.owner, botId: account.bot } : null, lastError, login: session ? { active: session.active, status: session.status, image: session.image } : null,
-    version: '0.7.4', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approval) } : null,
+    version: '0.8.0', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), permissions: permissionsStatus(), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approvals?.busy) } : null,
     collection: state.collection ? { messages: state.collection.messages.length, attachments: state.collection.messages.reduce((sum, source) => sum + source.media.length, 0) } : null,
     outboxPending: state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length, ...(includeRecords ? {tasks: ownedState().inbox.slice(-30).reverse().map(({ taskId, parentTaskId, supplementStatus, supplementReceipt, text, status, stage, receipt, delivery, result, memoryUsed, memoryError, createdAt, startedAt, finishedAt, deliveredAt, attachments, outputs }) => ({ attachments: (attachments || []).map(({kind, name}) => ({kind, name})), outputs: (outputs || []).map(({kind, name, delivery}) => ({kind, name, delivery})), taskId, parentTaskId, supplementStatus, supplementReceipt, stage, memoryUsed, memoryError, title: (text || '微信媒体任务').slice(0, 120), status, receipt, delivery, result, createdAt, startedAt, finishedAt, deliveredAt })), history: ownedState().history } : {}) };
 }
@@ -642,7 +689,7 @@ function taskTitle(job) {
   return ((kind ? kind+'任务' : '微信媒体任务') + (names.length ? ' · '+names.join('、') : '')).slice(0,120);
 }
 function taskNeedsAttention(job) {
-  return job.status === 'failed' || job.stage === 'approval' || ['unknown','partial','failed'].includes(job.delivery) || ['unknown','rejected'].includes(job.supplementStatus) || (job.receipt === 'unknown' && job.delivery !== 'sent');
+  return approvalNeedsAttention(job) || job.status === 'failed' || job.stage === 'approval' || ['unknown','partial','failed'].includes(job.delivery) || ['unknown','rejected'].includes(job.supplementStatus) || (job.receipt === 'unknown' && job.delivery !== 'sent');
 }
 function taskIsActive(job) { return ['pending','running'].includes(job.status) || (job.status === 'supplement' && ['pending','preparing','sending'].includes(job.supplementStatus)); }
 function taskList(body) {
@@ -655,7 +702,7 @@ function taskList(body) {
   const pages = Math.max(1, Math.ceil(matches.length / 20)); const selectedPage = Math.min(page, pages);
   return { connected, current: current ? {taskId:current.job.taskId,title:taskTitle(current.job)} : null, total:tasks.length, matched:matches.length, page:selectedPage, pages,
     counts:{all:tasks.length,active:tasks.filter(taskIsActive).length,attention:tasks.filter(taskNeedsAttention).length,finished:tasks.filter(job => !taskIsActive(job)).length},
-    tasks:matches.slice((selectedPage-1)*20,selectedPage*20).map(job => ({taskId:job.taskId,title:taskTitle(job),state:taskState(job),active:taskIsActive(job),attention:taskNeedsAttention(job),createdAt:job.createdAt,startedAt:job.startedAt,finishedAt:job.finishedAt,delivery:job.delivery})) };
+    tasks:matches.slice((selectedPage-1)*20,selectedPage*20).map(job => ({taskId:job.taskId,title:taskTitle(job),state:taskState(job),active:taskIsActive(job),attention:taskNeedsAttention(job),createdAt:job.createdAt,startedAt:job.startedAt,finishedAt:job.finishedAt,delivery:job.delivery,approvalStamp:(job.approvals||[]).map(item=>item.status+':'+(item.finishedAt||item.expiresAt||item.createdAt)).join('|')})) };
 }
 async function taskDetail(id) {
   if (typeof id !== 'string' || !/^T[A-F0-9]{8,64}$/i.test(id)) throw new Error('任务编号无效');
@@ -665,7 +712,7 @@ async function taskDetail(id) {
   const outputs = await Promise.all((task.outputs || []).map(async output => ({name:output.name || output.kind,delivery:output.delivery,availability:await attachmentState(output)})));
   if (ownerKey !== accountKey(account)) throw new Error('绑定账号已切换，请刷新任务记录');
   return { taskId:task.taskId,title:taskTitle(task),state:taskState(task),summary:taskSummary(task),result:task.result || '',parentTaskId:task.parentTaskId,memoryIds:(task.memoryUsed || []).map(entry=>entry.id),
-    outputs };
+    outputs, approvals: (task.approvals || []).map(item => ({ ...item, label: approvalLabels[item.status] || '审批状态未知' })) };
 }
 async function action(name, body) {
   if (name === 'status') return publicStatus();
@@ -691,16 +738,17 @@ async function action(name, body) {
   if (name === 'pin') { if (!session?.active || !session.status.includes('need_verifycode') || !/^\d{4,12}$/.test(body.pin)) throw new Error('请输入手机显示的数字验证码'); session.pin = body.pin; return { ok: true }; }
   if (name === 'cancelLogin') { session?.controller.abort(); if (session) { session.active = false; session.image = null; session.status = 'cancelled'; } return { ok: true }; }
   if (name === 'save') {
-    await memoryWorker.cancel();
-    if (busy(true)) throw new Error('请等待任务结束后保存设置');
     const next = await validateSettings({ ...settings, ...body });
+    const otherChanges = Object.keys(defaults).some(key => !['sandbox', 'approvalsReviewer'].includes(key) && JSON.stringify(settings[key]) !== JSON.stringify(next[key]));
+    if (busy(true) && otherChanges) throw new Error('任务执行中只能保存权限供下轮生效，其他设置请等待任务结束后保存');
+    if (otherChanges) await memoryWorker.cancel();
     if (next.workspace !== settings.workspace && state.collection?.messages.length) throw new Error('请先用 /analyze 提交暂存材料，或 /discard 清空，再更换工作目录');
     if (next.memoryDirectory !== settings.memoryDirectory) await memory.migrate(next.memoryDirectory);
     await save('settings', next);
     memory.directory = next.memoryDirectory; memory.capacity = next.memoryCapacity;
-    if (settings.workspace !== next.workspace || settings.sandbox !== next.sandbox) { const previous = app; app = null; loadedThread = null; await previous?.close(); }
+    if (settings.workspace !== next.workspace) { const previous = app; app = null; loadedThread = null; appliedPermissions = null; await previous?.close(); }
     if (settings.workspace !== next.workspace) { state.thread = null; delete state.collection; await persist(); }
-    settings = next; memoryWorker.kick(); return publicStatus();
+    settings = next; permissionError = ''; await applyPermissionsIfIdle(); memoryWorker.kick(); return publicStatus();
   }
   if (name === 'stop') return { message: await interrupt() };
   if (name === 'reconnect') { connected = false; lastError = ''; connect(); return publicStatus(); }
@@ -713,7 +761,7 @@ async function action(name, body) {
     await rm(home + '/account.json', { force: true }); account = null;
     state.outbox = []; state.memoryJobs = []; state.accountKey = null; delete state.memoryConfirmation; delete state.collection;
     state.cursor = ''; state.thread = null; state.inbox = []; state.seen = []; delete state.replyContext; delete state.sessionChoices; await persist();
-    const previous = app; app = null; loadedThread = null; await previous?.close(); return publicStatus();
+    const previous = app; app = null; loadedThread = null; appliedPermissions = null; permissionError = ''; await previous?.close(); return publicStatus();
   }
   throw new Error('不支持的操作');
 }
@@ -750,10 +798,11 @@ if (Object.hasOwn(storedSettings, 'voiceDelivery')) {
 }
 await persist();
 if (!isWindows) await rm(socket, { force: true });
-server.listen(socket, async () => { if (!isWindows) await chmod(socket, 0o600); log('微信后台已就绪'); connect(); });
+server.listen(socket, async () => { if (!isWindows) await chmod(socket, 0o600); log('微信后台已就绪'); connect(); void applyPermissionsIfIdle(); });
 async function shutdown() {
   if (closing) return; closing = true;
   await memoryWorker.cancel();
+  await current?.approvals?.close('stopped');
   polling?.abort(); session?.controller.abort(); current?.controller.abort(); delivery.abort(); complete('interrupted'); await persist().catch(() => {}); disposeAudio(); await app?.close();
   server.close(); await writing.catch(() => {}); if (!isWindows) await rm(socket, { force: true }); await lock.close(); await rm(home + '/daemon.lock', { force: true }); process.exit(0);
 }

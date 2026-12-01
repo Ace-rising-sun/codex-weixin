@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { execFileSync } from "node:child_process";
+import { verifyCodexPermissions } from './permission-smoke.mjs';
 const directory = await mkdtemp(join(tmpdir(), "weixin-install-"));
 process.env.CODEX_WEIXIN_HOME = join(directory, "data");
 process.env.CODEX_HOME = join(directory, "codex");
@@ -21,6 +22,7 @@ const source = await readFile(join(root, ".mcp.json"));
 let registered = false;
 let pluginRegistered = false;
 try {
+  await verifyCodexPermissions(codex, join(directory, 'permission-project'));
   await registerPlugin(codex);
   pluginRegistered = true;
   await registerService({

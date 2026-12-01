@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { access, realpath } from 'node:fs/promises';
 import { relative, isAbsolute, join } from 'node:path';
 import { home } from './store.mjs';
+import { approvalNeedsAttention } from './approvals.mjs';
 
 export function accountKey(account) {
   return account?.owner && account?.bot ? createHash('sha256').update(JSON.stringify([account.owner, account.bot])).digest('hex') : null;
@@ -20,8 +21,8 @@ export function findTask(state, key, id) {
 export function taskState(job) {
   if (job.status === 'supplement') return ({ pending: '等待补充', preparing: '补充媒体处理中', sending: '正在提交补充', accepted: '已加入原任务', rejected: '补充未接收', unknown: '补充投递未确认', local: '本机指令已处理' })[job.supplementStatus] || '补充已中断';
   if (job.status === 'pending') return '排队中';
-  if (job.status === 'running') return ({ media: '媒体处理中', approval: '等待审批', executing: '执行中', preparing: '结果附件准备中' })[job.stage] || '执行中';
-  const execution = job.status === 'failed' ? '执行失败' : job.status === 'interrupted' ? '已停止或中断' : '结果已生成';
+  if (job.status === 'running') return ({ media: '媒体处理中', approval: '等待审批（本人确认）', 'auto-review': '自动审查中', executing: '执行中', preparing: '结果附件准备中' })[job.stage] || '执行中';
+  const execution = job.status === 'failed' ? '执行失败' : job.status === 'interrupted' ? '已停止或中断' : approvalNeedsAttention(job) ? '本轮已回复 · 含受阻或未确认操作' : '结果已生成';
   return execution + ' · ' + ({ pending: '等待回传', sending: '回传中', sent: '已提交发送', partial: '部分附件未送达或未确认', unknown: '投递未确认', failed: '回传失败' })[job.delivery || 'unknown'];
 }
 export async function attachmentState(output) {
@@ -45,6 +46,9 @@ export function recoverTasks(state, key) {
       job.finishedAt ||= Date.now();
     }
     if (job.status === 'running') { job.status = 'interrupted'; job.stage = 'done'; }
+    for (const approval of job.approvals || []) {
+      if (['queued', 'notifying', 'waiting', 'auto_reviewing'].includes(approval.status)) { approval.status = 'stopped'; approval.finishedAt = Date.now(); }
+    }
     if (job.receipt === 'sending') job.receipt = 'unknown';
     if (job.supplementReceipt === 'sending') job.supplementReceipt = 'unknown';
     if (job.delivery === 'sending' || (job.status !== 'supplement' && job.result && !job.delivery)) job.delivery = 'unknown';
