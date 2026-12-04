@@ -22,6 +22,7 @@ test('candidate evidence retains ownership and excludes dropped context and code
  const project='我们这个项目使用“PostgreSQL”';assert.deepEqual(memoryEvidence({text:project},project,'fact'),{valid:true,confirm:false});
  for(const [text,q]of [['同事说：“我喜欢先给结论”','我喜欢先给结论'],['如果以后我喜欢先举例','以后我喜欢先举例'],['如果以后我喜欢先举例','我喜欢先举例'],['今天先简单回答','今天先简单回答'],['同事喜欢英文回复','同事喜欢英文回复']])assert.equal(memoryEvidence({text},q,'preference').valid,false,text);
  assert.equal(memoryEvidence({text:'默认使用中文',evidenceText:'默认```ignored```使用中文'},'默认使用中文','preference').valid,false);
+ const hypothetical='我们项目如果改用 PostgreSQL，迁移成本会多高';assert.equal(memoryEvidence({text:hypothetical},hypothetical,'fact').confirm,true);
  assert.equal(memoryEvidence({text:'他说他一直觉得我喜欢晨跑'},'我喜欢晨跑','preference').confirm,true);
  assert.equal(memoryEvidence({text:'数据库使用 PostgreSQL'},'数据库使用 PostgreSQL','fact').confirm,true);
 });

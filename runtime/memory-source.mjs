@@ -37,5 +37,5 @@ export function memoryEvidence(source,quote,category) {
   // plausible durable information is a suggestion, rather than a silent guess.
   const firsthand=/(?:我|我们|本人|本项目|这个项目|当前项目|本仓库|这个仓库|当前工作区)|^(?:以后|今后|从现在起|每次|默认|请以后|希望以后)/u.test(quote);
   const quotedWhole=/^[“"‘'][\s\S]*[”"’']$/u.test(quote.trim());
-  return {valid:true,confirm:reportedContext||!firsthand||quotedWhole||thirdParty.test(quote)||temporary.test(quote)||(category==='fact'&&durable.test(quote)&&/以后|今后/u.test(quote))};
+  return {valid:true,confirm:/如果|假如|假设/u.test(quote)||reportedContext||!firsthand||quotedWhole||thirdParty.test(quote)||temporary.test(quote)||(category==='fact'&&durable.test(quote)&&/以后|今后/u.test(quote))};
 }
