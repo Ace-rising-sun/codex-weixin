@@ -23,7 +23,8 @@ test('custom task receipts and role context are real while control replies stay 
  const texts=(await f.sent()).map(m=>m.item_list[0].text_item.text);assert.equal(texts[0],'小玉收到啦。');
  const turn=(await f.calls()).find(c=>c.method==='turn/start');assert.match(turn.params.additionalContext['weixin-channel'].value,/小玉/);assert.match(turn.params.additionalContext['weixin-channel'].value,/温和，先给结论/);
  await f.command('/status',/微信已连接/);assert.equal((await f.sent()).filter(m=>m.item_list[0].text_item.text==='小玉收到啦。').length,1);
- const saved=await testControl(f.home,'save',{roleName:'助手乙'});assert.equal(saved.settings.persona,'温和，先给结论');
+ await f.until(s=>!s.busy);
+ const saved=await testControl(f.home,'save',{roleName:'助手乙'});assert.equal(saved.error,undefined);assert.equal(saved.settings.persona,'温和，先给结论');
 });
 
 test('queue and supplemental receipts do not falsely use the configured processing phrase',{timeout:14000},async t=>{
