@@ -151,7 +151,7 @@ html{scrollbar-gutter:stable}
   element('search').addEventListener('input', render);
   (async () => {
     try {
-      await request('ui/initialize', { appInfo: { name: 'weixin-history', version: '0.10.0' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
+      await request('ui/initialize', { appInfo: { name: 'weixin-history', version: '0.10.1' }, appCapabilities: {}, protocolVersion: '2026-01-26' });
       window.parent.postMessage({ jsonrpc: '2.0', method: 'ui/notifications/initialized', params: {} }, '*');
 const stopSizeUpdates=observeAppContentSize(document.querySelector('main'),height=>window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/size-changed',params:{height}},'*'));
 window.addEventListener('pagehide',stopSizeUpdates,{once:true});

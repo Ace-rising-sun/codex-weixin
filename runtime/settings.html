@@ -14,7 +14,7 @@ html{scrollbar-gutter:stable}
 </style>
 </head>
 <body><main>
-<header><div class="heading"><h1>微信 Codex 设置</h1><p>连接、模型、偏好与记忆 · <span id="app-version">v0.10.0</span></p></div><span id="connection" class="badge" role="status">读取中</span></header>
+<header><div class="heading"><h1>微信 Codex 设置</h1><p>连接、模型、偏好与记忆 · <span id="app-version">v0.10.1</span></p></div><span id="connection" class="badge" role="status">读取中</span></header>
 <output id="notice" role="status" aria-live="polite" hidden></output>
 <details class="panel" id="connection-panel">
 <summary><span class="symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M20 11a7 7 0 0 1-7 7H8l-4 3v-5a7 7 0 1 1 16-5Z"/><path d="M8 10h.01M12 10h.01M16 10h.01"/></svg></span><span><span class="panel-title">微信连接</span><span id="connection-summary" class="panel-hint">本人扫码连接 ClawBot</span></span></summary>
@@ -118,7 +118,7 @@ for(const format of ['json','md'])$('memory-'+format).onclick=async()=>{try{cons
 $('memory-download').onclick=()=>{const url=URL.createObjectURL(new Blob([$('memory-export').value],{type:memoryExportFormat==='json'?'application/json':'text/markdown'}));const link=document.createElement('a');link.href=url;link.download='weixin-memory.'+memoryExportFormat;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);};
 $('memory-file').onchange=async()=>{const file=$('memory-file').files[0];if(file?.size>4*1024*1024){notice('备份最多 4 MB',true);return;}if(file)$('memory-restore').value=await file.text();};$('memory-restore-button').onclick=async()=>{if(!confirm('按编号合并备份？冲突时不覆盖当前条目。'))return;try{const result=await tool('weixin.memory.change',{requestId:crypto.randomUUID(),action:'restore',document:$('memory-restore').value});await refreshMemories();notice(result.message);}catch(error){notice(error.message,true);}};
 async function poll(){if(destroyed)return;if(document.visibilityState!=='hidden')await refresh();if(!destroyed)pollTimer=setTimeout(poll,5000);}
-(async()=>{try{await request('ui/initialize',{appInfo:{name:'codex-weixin',version:'0.10.0'},appCapabilities:{},protocolVersion:'2026-01-26'});window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}},'*');
+(async()=>{try{await request('ui/initialize',{appInfo:{name:'codex-weixin',version:'0.10.1'},appCapabilities:{},protocolVersion:'2026-01-26'});window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/initialized',params:{}},'*');
 const stopSizeUpdates=observeAppContentSize(document.querySelector('main'),height=>window.parent.postMessage({jsonrpc:'2.0',method:'ui/notifications/size-changed',params:{height}},'*'));
 window.addEventListener('pagehide',stopSizeUpdates,{once:true});await poll();}catch(error){notice(error.message,true);}})();
 window.addEventListener('pagehide',()=>{destroyed=true;clearTimeout(pollTimer);for(const item of pending.values())clearTimeout(item.timer);pending.clear();});
