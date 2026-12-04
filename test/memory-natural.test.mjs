@@ -46,6 +46,7 @@ test('real daemon learns an ordinary expression containing an example, recalls i
 test('skipped sources have visible metadata without copying their private contents or invoking extraction',async t=>{
  const f=await fixture(t,{settings:{autoMemory:true}});await f.push('token: synthetic-value');await f.until(s=>s.memoryLearning.latest?.status==='skipped');
  assert.match((await f.status()).memoryLearning.latest.summary,/敏感信息/);assert.equal((await f.calls()).filter(c=>c.method==='memory/extract').length,0);
+ await f.until(async()=>Boolean((await f.disk()).inbox[0]?.memoryCheck));
  const record=(await f.disk()).inbox[0].memoryCheck;assert.doesNotMatch(JSON.stringify(record),/synthetic-value/);
 });
 
