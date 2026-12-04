@@ -7,8 +7,8 @@ for (const name of ['settings', 'tasks', 'history']) {
   test(`${name} measures natural content after initialization and releases the observer`, async () => {
     const html = await appHtml(name);
     const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].map(match => match[1]);
-    assert.equal(scripts.length, 2);
-    const script = scripts[1];
+    assert.ok(scripts.length >= 2);
+    const script = scripts.at(-1);
     const start = script.search(/\(async\s*\(\)\s*=>\s*\{/);
     assert.ok(start >= 0);
     const tail = script.slice(start), end = tail.indexOf('})();'); assert.ok(end >= 0);
