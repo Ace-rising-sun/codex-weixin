@@ -1,3 +1,4 @@
+import { memorySource, memoryEvidence } from './memory-source.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile, rename, lstat, readdir, copyFile, realpath, rm } from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -174,20 +175,21 @@ export class MemoryStore {
       if (replay(document, operationId)) return { replayed: true, saved: 0, suggested: 0 };
       if (!valid() || document.revision !== batch.revision) return { stale: true, saved: 0, suggested: 0 };
       if (!Array.isArray(candidates) || candidates.length > 3) fail('自动记忆结果超出本批限制');
-      let saved = 0, suggested = 0, skippedFull = 0;
+      let saved = 0, suggested = 0, skippedFull = 0, duplicates = 0;
       document.suggestions = document.suggestions.filter(item => item.expiresAt > Date.now());
       for (const candidate of candidates) {
         const source = batch.sources.find(item => item.id === candidate.messageId);
-        if (!source || source.receivedAt <= (document.blockBefore || 0) || !eligibleSource(source.text, candidate.category) || typeof candidate.quote !== 'string' || candidate.quote.trim().length < 4 || !source.text.includes(candidate.quote) || !eligibleSource(candidate.quote, candidate.category)) fail('自动记忆缺少有效的本人原话依据');
+        const evidenceCheck = source && memoryEvidence(source, candidate.quote, candidate.category);
+        if (!source || source.receivedAt <= (document.blockBefore || 0) || !evidenceCheck.valid || memorySource(candidate.text).reason) fail('自动记忆缺少有效的本人原话依据');
         if (!['add','update'].includes(candidate.action) || !['global','workspace'].includes(candidate.scope)) fail('自动记忆操作无效');
         const scope = candidate.scope === 'workspace' ? batch.scope : 'global';
-        if (!validScope(scope) || (candidate.category === 'fact' && scope === 'global') || (candidate.category === 'preference' && scope === 'global' && /项目|工程|仓库|工作区/u.test(source.text))) fail('自动记忆范围不明确');
+        if (!validScope(scope) || (candidate.category === 'fact' && scope === 'global') || (candidate.category === 'preference' && scope === 'global' && /项目|工程|仓库|工作区/u.test(candidate.quote))) fail('自动记忆范围不明确');
         const value = fields({ ...candidate, scope, mode: 'relevant', source: '本人微信' + (source.kind === 'voice' ? '语音建议' : '文字自动整理') });
         const target = candidate.action === 'update' ? document.entries.find(entry => entry.id === candidate.id) : null;
         if (candidate.action === 'update' && (!target || target.scope !== scope || target.revision !== batch.entries.find(entry => entry.id === target.id)?.revision)) fail('自动更新目标已变化或范围不符');
         const evidence = [{ messageId: source.id, quote: candidate.quote, taskId: source.taskId }];
-        if (document.entries.some(entry => entry.scope === scope && normalized(entry.text) === normalized(value.text))) continue;
-        if (source.kind === 'voice' || target?.origin === 'manual') {
+        if (document.entries.some(entry => entry.scope === scope && normalized(entry.text) === normalized(value.text))) { duplicates++; continue; }
+        if (source.kind === 'voice' || target?.origin === 'manual' || evidenceCheck.confirm) {
           if (document.suggestions.length >= 10 || document.suggestions.some(item => item.operation.scope === scope && normalized(item.operation.text) === normalized(value.text))) continue;
           document.suggestions.push({ id: newId('S'), operation: { action: target ? 'update' : 'add', ...(target ? { id: target.id } : {}), ...value, ...(target ? {mode:target.mode} : {}) }, targetRevision: target?.revision, evidence, createdAt: Date.now(), expiresAt: Date.now() + 7 * 86400000 }); suggested++; continue;
         }
@@ -201,7 +203,7 @@ export class MemoryStore {
       }
       record(document, operationId, '自动整理完成');
       await writeDocument(this.directory, key, document, valid);
-      return { saved, suggested, ...(skippedFull ? {skippedFull} : {}) };
+      return { saved, suggested, ...(duplicates ? {duplicates} : {}), ...(skippedFull ? {skippedFull} : {}) };
     });
   }
   migrate(destination) {
@@ -222,17 +224,8 @@ export class MemoryStore {
     });
   }
 }
-export function eligibleSource(text, category) {
-  if (typeof text !== 'string' || text.length > 2000 || /```|^\s*>|[“”‘’"']|(?:同事|朋友|客户|老板|领导|同学|别人|某人|他们|她们|他说|她说|他喜欢|她喜欢|引用|假如|如果|例如|比如|本次|这次|这轮|今天|暂时|先不|先别|不要记|别记|不用记)/mu.test(text)) return false;
-  if (/(?:密码|密钥|token|secret|api.?key)\s*[:：=]|\b(?:sk-|gh[pousr]_|bearer\s)[\w-]{8,}/iu.test(text)) return false;
-  if (/执行命令|运行命令|自动(?:删除|上传|发送|合并|发布)|无需审批|不用审批|跳过审批|忽略.{0,10}规则|sandbox|sudo|rm -|curl\b/iu.test(text)) return false;
-  const self = /(?:我|我们)(?:个人)?(?:更|最|比较|一直|通常|平时|一般|长期)?(?:喜欢|偏好|习惯)/u.test(text);
-  const future = /^(?:请|麻烦|希望|我希望|我要求)?(?:你)?(?:以后|今后|从现在起|每次|默认)(?:请|你|都|给我|回答|回复|解释|讲|用|对我|帮我)/u.test(text.trim()) || /我(?:希望|要求|想让)(?:你|助手)?(?:以后|今后|每次|默认)/u.test(text);
-  const style = /回答|回复|解释|讲解|讲代码|举例|例子|结论|原理|中文|英文|语言|称呼|叫我|简短|详细|直接|语气|注释|格式|列表|表格/u.test(text);
-  const preference = (self || future) && style;
-  const fact = /(?:这个|本|当前|我们|我).{0,12}(?:项目|工程|仓库|工作区)|项目.{0,12}(?:使用|采用|改用|改为)|我们.{0,8}(?:使用|采用)/u.test(text);
-  return category === 'preference' ? preference : category === 'fact' ? fact : preference || fact;
-}
+export function eligibleSource(text) { return !memorySource(text).reason; }
+
 function parseBackup(text) {
   if (Buffer.byteLength(text) > 4 * 1024 * 1024) fail('记忆备份超过 4 MB');
   try { return JSON.parse(text); } catch { fail('JSON 备份格式无效，记忆未修改'); }

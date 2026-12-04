@@ -118,7 +118,7 @@ test('new foreground work preempts a slow extractor without waiting or changing 
  await f.until(s=>s.tasks.length===2&&s.tasks[0].status==='completed'&&!s.current);
  assert.equal((await testControl(f.home,'memoryList')).entries.length,0);
  assert.equal((await f.calls()).filter(call=>call.method==='turn/start').length,2);
- assert.equal((await f.status()).memoryLearning.latest.status,'cancelled');
+ await f.until(async()=>{const state=await f.disk();return state.memoryJobs.find(job=>job.id===state.inbox.find(task=>task.id==='learn').taskId)?.status==='cancelled';});
 });
 
 test('disable and workspace changes cancel extraction and prevent late commits', {timeout:15000},async t=>{
