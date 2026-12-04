@@ -97,3 +97,6 @@ MemoryWorker 对未入队的有效来源记录短原因和时间，不另复制�
 
 
 表情草稿预览使用 FileReader 内嵌数据，不依赖 blob: 地址在宿主中的注册与解析，不添加额外 CSP 放行。只有 img.onload 确认解码后才显示；读文件、解码与清理均按当前 FileReader/所选文件校验，旧回调不得覆盖新选择。预览失败不绕过后台真实图片校验。
+
+
+MCP App 不依赖 window.prompt/confirm/alert。破坏性操作通过 app-view 注入的 confirmInline 在页面内确认，取消、Escape、换绑或页面关闭不执行操作；每页最多一个待确认操作。表情改名在卡片表单编辑，后台成功后才显示改名成功。
