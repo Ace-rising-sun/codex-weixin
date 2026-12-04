@@ -7,7 +7,7 @@ const html = await readFile(new URL('../runtime/settings.html', import.meta.url)
 const script = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].at(-1)[1];
 const logic = script.slice(script.indexOf('function values()'), script.indexOf('function render(data)'));
 const fields = vm.runInNewContext('(' + script.match(/const fields=(\{[^\n]+\});/)[1] + ')');
-const defaults = { workspace: '/example/project', model: 'example-model', effort: 'high', sandbox: 'workspace-write', approvalsReviewer: 'user', persona: '', timeoutMinutes: 0, messageMode: 'immediate', maxMediaMb: 20, memoryDirectory: '/example/memory', memoryCapacity: 100, autoMemory: false };
+const defaults = { workspace: '/example/project', model: 'example-model', effort: 'high', sandbox: 'workspace-write', approvalsReviewer: 'user', roleName:'',receiptTemplate:'已接收，Codex 正在处理。',persona: '', timeoutMinutes: 0, messageMode: 'immediate', maxMediaMb: 20, memoryDirectory: '/example/memory', memoryCapacity: 100, autoMemory: false };
 function fixture() {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(match => [match[1], { value: '', checked: false, hidden: false, disabled: false, textContent: '', dataset: {} }]));
   const radios = selector => selector.includes('permission-sandbox') ? ['read-only','workspace-write','danger-full-access'].map(value => ({ value })) : ['user','auto_review'].map(value => ({ value }));
@@ -47,4 +47,21 @@ test('full access removes contradictory review choices and failed verification i
   assert.equal(f.get('permission-phase').textContent, '未应用');
   assert.equal(f.get('permission-feedback').textContent, '权限未确认');
   assert.match(f.get('permission-actual').textContent, /尚未取得/);
+});
+
+test('persona and receipt drafts preview the role name without changing saved settings',()=>{
+ const f=fixture();f.get('role-name').value='小玉';f.get('receipt-template').value='{角色名}收到，马上看看。';f.context.updateForm();
+ assert.equal(f.get('receipt-preview').textContent,'小玉收到，马上看看。');assert.equal(f.context.savedSettings.roleName,'');assert.equal(f.get('save').disabled,false);
+ f.context.foregroundBusy=true;f.context.updateForm();assert.equal(f.get('save').disabled,true);
+ f.context.fill({...defaults});assert.equal(f.get('receipt-preview').textContent,'已接收，Codex 正在处理。');
+});
+
+test('successful own saves adopt the normalized baseline without a false external conflict',()=>{
+ const f=fixture();f.get('role-name').value='小玉';const submitted=f.context.values();const saved={...defaults,...submitted};
+ f.context.conflict=true;f.context.acceptSaved(saved,submitted);assert.equal(f.context.conflict,false);assert.equal(f.context.dirty(),false);assert.equal(f.get('save').disabled,true);
+});
+
+test('typing during an in-flight save keeps the newer draft while advancing its saved baseline',()=>{
+ const f=fixture();f.get('role-name').value='小玉';const submitted=f.context.values();f.get('role-name').value='小玉二号';
+ f.context.acceptSaved({...defaults,...submitted},submitted);assert.equal(f.get('role-name').value,'小玉二号');assert.equal(f.context.savedSettings.roleName,'小玉');assert.equal(f.context.conflict,false);assert.equal(f.context.dirty(),true);assert.equal(f.get('save').disabled,false);
 });

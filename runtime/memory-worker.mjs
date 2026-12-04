@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { eligibleSource } from './memory.mjs';
+import { memorySource, learningReasons } from './memory-source.mjs';
 import { extractMemory } from './memory-extractor.mjs';
 
 export class MemoryWorker {
@@ -12,23 +12,36 @@ export class MemoryWorker {
     for (const job of state().memoryJobs) if (job.status === 'running') { job.status = 'unknown'; job.error = '上次提炼结果未确认，不会自动重试'; delete job.batch; delete job.candidates; }
   }
   publicStatus() {
-    const jobs = (this.state().memoryJobs || []).filter(job => job.accountKey === this.accountKey());
-    return { active: Boolean(this.active), pending: jobs.filter(job => ['pending','prepared'].includes(job.status)).length, latest: jobs.at(-1) ? { status: jobs.at(-1).status, saved: jobs.at(-1).saved, suggested: jobs.at(-1).suggested, skippedFull: jobs.at(-1).skippedFull, error: jobs.at(-1).error, finishedAt: jobs.at(-1).finishedAt } : null };
+    const state=this.state(),key=this.accountKey();
+    const jobs=(state.memoryJobs||[]).filter(job=>job.accountKey===key);
+    const checks=(state.inbox||[]).filter(job=>job.accountKey===key&&job.memoryCheck).map(job=>job.memoryCheck);
+    const latest=[...checks,...jobs].sort((a,b)=>(b.finishedAt||b.createdAt)-(a.finishedAt||a.createdAt))[0];
+    const labels={pending:'等待空闲',running:'正在整理',prepared:'等待保存',cancelled:'前台任务或设置变更已取消本次整理',failed:'整理失败',unknown:'上次结果未确认，不会自动重试',stale:'记忆已变化，旧结果未保存'};
+    const summary=!latest?'':latest.status==='completed'
+      ? latest.saved||latest.suggested ? `已保存 ${latest.saved||0} 条，待确认 ${latest.suggested||0} 条`+(latest.skippedFull?`，容量不足跳过 ${latest.skippedFull} 条`:'')
+        : latest.skippedFull ? '容量已满，本次未新增' : latest.duplicates ? '内容重复，没有重复保存' : '未发现需要长期保存的信息'
+      : latest.status==='skipped'?learningReasons[latest.reason]||'本次未整理':labels[latest.status]||'待核对';
+    return {active:Boolean(this.active),pending:jobs.filter(job=>['pending','prepared'].includes(job.status)).length,
+      latest:latest?{status:latest.status,summary,saved:latest.saved,suggested:latest.suggested,duplicates:latest.duplicates,skippedFull:latest.skippedFull,error:latest.error,finishedAt:latest.finishedAt}:null};
   }
   async enqueue(task, sources, scope, revision) {
-    if (!this.settings().autoMemory || !sources.some(source => eligibleSource(source.text)) || revision === undefined) return;
-    const state = this.state();
-    const id = task.taskId;
-    if (state.memoryJobs.some(job => job.id === id && job.accountKey === task.accountKey)) return;
-    if (state.memoryJobs.filter(job => ['pending','prepared','running'].includes(job.status)).length >= 3) return;
-    const document = await this.store.read(task.accountKey);
-    if (document.revision !== revision) return;
-    const validSources = sources.filter(source => eligibleSource(source.text) && source.receivedAt > (document.blockBefore || 0)).slice(0, 8);
-    if (!validSources.length) return;
-    const entries = document.entries.filter(entry => entry.scope === 'global' || entry.scope === scope).slice(-100);
-    state.memoryJobs.push({ id, accountKey: task.accountKey, status: 'pending', createdAt: Date.now(), batch: { id: randomUUID(), scope, revision, blockBefore: document.blockBefore || 0, entries, sources: validSources } });
-    state.memoryJobs = [...state.memoryJobs.filter(job => ['pending','prepared','running'].includes(job.status)), ...state.memoryJobs.filter(job => !['pending','prepared','running'].includes(job.status)).slice(-30)].sort((a,b)=>a.createdAt-b.createdAt);
-    await this.persist(); this.kick();
+    if(!this.settings().autoMemory||!sources.length)return;
+    const state=this.state(),id=task.taskId;
+    if(state.memoryJobs.some(job=>job.id===id&&job.accountKey===task.accountKey))return;
+    const skip=async reason=>{task.memoryCheck={status:'skipped',reason,finishedAt:Date.now()};await this.persist();};
+    if(revision===undefined)return skip('no_context');
+    const assessed=sources.map(source=>({source,check:memorySource(source.text)}));
+    const allowed=assessed.filter(item=>!item.check.reason).map(({source,check})=>({...source,text:check.text,...(source.text!==check.text?{evidenceText:source.text}:{})}));
+    if(!allowed.length)return skip(assessed[0]?.check.reason||'empty');
+    if(state.memoryJobs.filter(job=>['pending','prepared','running'].includes(job.status)).length>=3)return skip('queue_full');
+    const document=await this.store.read(task.accountKey);
+    if(document.revision!==revision)return skip('changed');
+    const validSources=allowed.filter(source=>source.receivedAt>(document.blockBefore||0)).slice(0,8);
+    if(!validSources.length)return skip('expired');
+    const entries=document.entries.filter(entry=>entry.scope==='global'||entry.scope===scope).slice(-100);
+    state.memoryJobs.push({id,accountKey:task.accountKey,status:'pending',createdAt:Date.now(),batch:{id:randomUUID(),scope,revision,blockBefore:document.blockBefore||0,entries,sources:validSources}});
+    state.memoryJobs=[...state.memoryJobs.filter(job=>['pending','prepared','running'].includes(job.status)),...state.memoryJobs.filter(job=>!['pending','prepared','running'].includes(job.status)).slice(-30)].sort((a,b)=>a.createdAt-b.createdAt);
+    await this.persist();this.kick();
   }
   kick() {
     if (this.timer || this.active || !this.settings().autoMemory) return;
