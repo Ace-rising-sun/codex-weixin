@@ -7,11 +7,11 @@ const html = await readFile(new URL('../runtime/settings.html', import.meta.url)
 const script = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/g)].at(-1)[1];
 const logic = script.slice(script.indexOf('function values()'), script.indexOf('function render(data)'));
 const fields = vm.runInNewContext('(' + script.match(/const fields=(\{[^\n]+\});/)[1] + ')');
-const defaults = { workspace: '/example/project', model: 'example-model', effort: 'high', sandbox: 'workspace-write', approvalsReviewer: 'user', roleName:'',receiptTemplate:'已接收，Codex 正在处理。',persona: '', timeoutMinutes: 0, messageMode: 'immediate', maxMediaMb: 20, memoryDirectory: '/example/memory', memoryCapacity: 100, autoMemory: false };
+const defaults = { workspace: '/example/project', model: 'example-model', effort: 'high', sandbox: 'workspace-write', approvalsReviewer: 'user', emojiEnabled:false,stickersEnabled:false,roleName:'',receiptTemplate:'已接收，Codex 正在处理。',persona: '', timeoutMinutes: 0, messageMode: 'immediate', maxMediaMb: 20, memoryDirectory: '/example/memory', memoryCapacity: 100, autoMemory: false };
 function fixture() {
   const elements = new Map([...html.matchAll(/\bid="([^"]+)"/g)].map(match => [match[1], { value: '', checked: false, hidden: false, disabled: false, textContent: '', dataset: {} }]));
   const radios = selector => selector.includes('permission-sandbox') ? ['read-only','workspace-write','danger-full-access'].map(value => ({ value })) : ['user','auto_review'].map(value => ({ value }));
-  const state = { fields, savedSettings: null, latestData: null, foregroundBusy: false, saving: false, conflict: false, structuredClone, document: { querySelectorAll: radios }, $: id => { assert.ok(elements.has(id), id); return elements.get(id); } };
+  const state = { booleanFields:new Set(['autoMemory','emojiEnabled','stickersEnabled']), fields, savedSettings: null, latestData: null, foregroundBusy: false, saving: false, conflict: false, structuredClone, document: { querySelectorAll: radios }, $: id => { assert.ok(elements.has(id), id); return elements.get(id); } };
   const context = vm.createContext(state);
   vm.runInContext(logic, context);
   context.latestData = { permissions: { desired: { sandbox:'workspace-write',approvalsReviewer:'user' }, actual: { sandbox:'workspace-write',approvalsReviewer:'user',networkAccess:false }, status:'applied',workspace:'/example/project' } };
@@ -64,4 +64,10 @@ test('successful own saves adopt the normalized baseline without a false externa
 test('typing during an in-flight save keeps the newer draft while advancing its saved baseline',()=>{
  const f=fixture();f.get('role-name').value='小玉';const submitted=f.context.values();f.get('role-name').value='小玉二号';
  f.context.acceptSaved({...defaults,...submitted},submitted);assert.equal(f.get('role-name').value,'小玉二号');assert.equal(f.context.savedSettings.roleName,'小玉');assert.equal(f.context.conflict,false);assert.equal(f.context.dirty(),true);assert.equal(f.get('save').disabled,false);
+});
+
+test('expression switches are boolean drafts and join the existing save and discard flow',()=>{
+ const f=fixture();assert.equal(f.context.dirty(),false);f.get('emoji-enabled').checked=true;f.get('stickers-enabled').checked=true;f.context.updateForm();
+ assert.equal(f.context.values().emojiEnabled,true);assert.equal(f.context.values().stickersEnabled,true);assert.equal(f.get('save').disabled,false);
+ f.context.fill({...defaults});assert.equal(f.get('emoji-enabled').checked,false);assert.equal(f.get('stickers-enabled').checked,false);assert.equal(f.context.dirty(),false);
 });

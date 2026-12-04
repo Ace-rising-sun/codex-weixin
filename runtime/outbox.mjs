@@ -33,21 +33,25 @@ export class Outbox {
         await this.persist();
         await this.receipt(job.id);
         const errors = [];
-        for (const [index, output] of entry.outputs.entries()) {
-          controller.signal.throwIfAborted();
-          try {
-            const available = await attachmentState(output);
-            if (available !== '可重发') throw new Error(available);
-            await sendOutput(this.client(), { ...job, context: this.context(job) }, output, (job.maxMediaMb || 20) * 1024 * 1024, controller.signal, async () => { output.delivery = 'sending'; await this.persist(); });
-            output.delivery = 'sent';
-          } catch (error) {
-            output.delivery = output.delivery === 'sending' ? 'unknown' : 'failed';
-            output.error = error.message === '已过期或缺失' || error.message === '不可用' ? error.message : '附件发送失败或投递未确认';
-            errors.push(`附件 ${index + 1}：${output.error}。可在插件任务记录中查看。`);
+        const deliverOutputs = async expressions => {
+          for (const [index, output] of entry.outputs.entries()) {
+            if (Boolean(output.stickerId) !== expressions) continue;
+            controller.signal.throwIfAborted();
+            try {
+              const available = await attachmentState(output);
+              if (available !== '可重发') throw new Error(available);
+              await sendOutput(this.client(), { ...job, context: this.context(job) }, output, (job.maxMediaMb || 20) * 1024 * 1024, controller.signal, async () => { output.delivery = 'sending'; await this.persist(); });
+              output.delivery = 'sent';
+            } catch (error) {
+              output.delivery = output.delivery === 'sending' ? 'unknown' : 'failed';
+              output.error = error.message === '已过期或缺失' || error.message === '不可用' ? error.message : '附件发送失败或投递未确认';
+              errors.push(`附件 ${index + 1}：${output.error}。可在插件任务记录中查看。`);
+            }
+            if (entry.kind === 'initial') Object.assign(job.outputs[index], { delivery: output.delivery, error: output.error });
+            await this.persist();
           }
-          if (entry.kind === 'initial') Object.assign(job.outputs[index], { delivery: output.delivery, error: output.error });
-          await this.persist();
-        }
+        };
+        await deliverOutputs(false);
         if (errors.length) entry.parts.push(...splitText(errors.join('\n')).map(text => ({ text, delivery: 'pending' })));
         // All text and attachment statuses are durable before their irreversible submissions.
         await this.persist();
@@ -64,6 +68,8 @@ export class Outbox {
           }
           await this.persist();
         }
+        if (entry.parts.every(part => part.delivery === 'sent')) await deliverOutputs(true);
+        else for (const [index, output] of entry.outputs.entries()) if (output.stickerId) { output.delivery = 'failed'; output.error = '文字投递未确认，表情未发送'; if (entry.kind === 'initial') Object.assign(job.outputs[index], { delivery: output.delivery, error: output.error }); }
         entry.status = entry.parts.some(part => part.delivery === 'unknown') ? 'unknown' : entry.outputs.some(output => output.delivery !== 'sent') ? 'partial' : 'sent';
         entry.finishedAt = Date.now();
         if (entry.kind === 'initial') { job.delivery = entry.status; job.deliveredAt = Date.now(); job.stage = 'done'; }

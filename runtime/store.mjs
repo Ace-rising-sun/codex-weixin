@@ -19,7 +19,7 @@ export async function save(name, value) {
   await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
   await rename(temporary, file);
 }
-export const defaults = { workspace: homedir(), model: 'gpt-6.2-sol', effort: 'high', roleName: '', receiptTemplate: defaultReceipt, persona: '表达自然，先回答结果。清楚说明实际完成的工作与待确认事项。', timeoutMinutes: 0, messageMode: 'immediate', sandbox: 'read-only', approvalsReviewer: 'user', maxMediaMb: 20, memoryDirectory: join(home, 'memory'), memoryCapacity: 100, autoMemory: false };
+export const defaults = { workspace: homedir(), model: 'gpt-6.2-sol', effort: 'high', roleName: '', emojiEnabled: false, stickersEnabled: false, receiptTemplate: defaultReceipt, persona: '表达自然，先回答结果。清楚说明实际完成的工作与待确认事项。', timeoutMinutes: 0, messageMode: 'immediate', sandbox: 'read-only', approvalsReviewer: 'user', maxMediaMb: 20, memoryDirectory: join(home, 'memory'), memoryCapacity: 100, autoMemory: false };
 export async function validateSettings(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('设置格式无效');
   const result = { ...defaults, ...value };
@@ -32,6 +32,7 @@ export async function validateSettings(value) {
   if (!['user', 'auto_review'].includes(result.approvalsReviewer)) throw new Error('审批方式无效');
   if (typeof result.roleName !== 'string' || [...result.roleName].length > 30 || /[\x00-\x1f{}]/u.test(result.roleName)) throw new Error('角色名最多 30 字符，不能含换行或大括号');
   result.roleName = result.roleName.trim();
+  if (typeof result.emojiEnabled !== 'boolean' || typeof result.stickersEnabled !== 'boolean') throw new Error('表情开关设置无效');
   if (typeof result.receiptTemplate !== 'string' || !result.receiptTemplate.trim() || [...result.receiptTemplate].length > 200 || /[\x00-\x08\x0b-\x1f]/u.test(result.receiptTemplate) || [...result.receiptTemplate.matchAll(/\{([^{}]*)\}/gu)].some(m => m[1] !== '角色名')) throw new Error('接收回复语应为 1 到 200 字符，仅支持 {角色名} 占位符');
   if (typeof result.persona !== 'string' || result.persona.length > 4000) throw new Error('人设最多 4000 字');
   if (!Number.isInteger(result.maxMediaMb) || result.maxMediaMb < 1 || result.maxMediaMb > 100) throw new Error('附件大小限制应为 1 到 100 MB');
