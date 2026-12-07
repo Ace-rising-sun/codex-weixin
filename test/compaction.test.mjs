@@ -100,3 +100,12 @@ test('restart distinguishes definitely unsent compaction from an uncertain nativ
  const key='synthetic-key',state={inbox:[{id:'a',taskId:'T12345678',accountKey:key,status:'running',operation:'compact',compaction:{phase:'prepared'}}],outbox:[]};
  recoverTasks(state,key);assert.equal(state.inbox[0].status,'interrupted');assert.equal(state.inbox[0].compaction.phase,'interrupted');assert.match(state.inbox[0].result,/尚未提交/);
 });
+
+
+test('compaction refreshes the selected independent model even when thread permissions were already cached',{timeout:15000},async t=>{
+ const f=await fixture(t);const before=await seed(f);const saved=await testControl(f.home,'save',{model:'changed-model'});assert.equal(saved.error,undefined);
+ await f.push('/compact');await f.until(s=>!s.busy&&s.tasks.length===2&&s.tasks[0]?.delivery==='sent');
+ const calls=await f.calls(),index=calls.findIndex(c=>c.method==='thread/compact/start');
+ const settings=calls.slice(0,index).filter(c=>c.method==='thread/settings/update').at(-1);
+ assert.equal(settings.params.model,'changed-model');assert.equal(settings.params.threadId,before.activeThread);assert.equal((await f.status()).activeThread,before.activeThread);
+});

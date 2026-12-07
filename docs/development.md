@@ -104,6 +104,6 @@ MCP App 不依赖 window.prompt/confirm/alert。破坏性操作通过 app-view �
 
 ### 当前会话原生压缩
 
-`/compact` 与 `isCompactCommand` 白名单仅从本人独立文字准入。空闲时将 operation=compact、targetThreadId、prepared 状态与去重记录一起持久化，再由既有执行队列运行。执行前复用 configuredThread 校验工作目录、独立模型与权限，提交原生 `thread/compact/start` 前保存 submitting。空 RPC 响应仅代表受理；需要同会话/同轮次的 contextCompaction 条目完成和 turn/completed 才报告成功。
+`/compact` 与 `isCompactCommand` 白名单仅从本人独立文字准入。空闲时将 operation=compact、targetThreadId、prepared 状态与去重记录一起持久化，再由既有执行队列运行。执行前复用 configuredThread 刷新工作目录、独立模型与权限（不因权限缓存命中而跳过模型刷新），提交原生 `thread/compact/start` 前保存 submitting。空 RPC 响应仅代表受理；需要同会话/同轮次的 contextCompaction 条目完成和 turn/completed 才报告成功。
 
 压缩复用 current/worker、typing、时限、停止与结果队列，禁止将普通补充送入压缩轮次；后续消息仍按顺序执行。不向模型发送“请总结”代替原生压缩，不注入新的记忆，也不触发后台记忆学习。执行/提交结果未确认时不自动重试；连接状态不确定须先关闭旧 app-server，后续任务才能恢复原会话。重启对运行中的 submitted 状态记录 unknown，已确认未提交的 prepared 记录 interrupted，均不重新提交。

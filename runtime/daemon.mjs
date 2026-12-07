@@ -247,8 +247,8 @@ function permissionsStatus() {
   const status = permissionError ? 'error' : permissionApplying ? 'applying' : matches ? 'applied' : current || worker ? 'pending' : state.thread ? 'unverified' : 'saved';
   return { desired, actual, status, error: permissionError || null, workspace: current?.settings.workspace || conversationWorkspace() };
 }
-async function configuredThread(codex, snapshot, threadId) {
-  if (loadedThread === threadId && appliedPermissions?.threadId === threadId && samePermissions(snapshot, appliedPermissions) && appliedPermissions.workspace === snapshot.workspace && !permissionError) return { response: { thread: { id: threadId } }, actual: appliedPermissions };
+async function configuredThread(codex, snapshot, threadId, {refreshSettings = false} = {}) {
+  if (!refreshSettings && loadedThread === threadId && appliedPermissions?.threadId === threadId && samePermissions(snapshot, appliedPermissions) && appliedPermissions.workspace === snapshot.workspace && !permissionError) return { response: { thread: { id: threadId } }, actual: appliedPermissions };
   let result;
   try { result = await configureThreadPermissions(codex, snapshot, threadId, loadedThread === threadId); }
   catch (error) { appliedPermissions = null; permissionError = safeError(error); throw error; }
@@ -285,7 +285,7 @@ async function compactConversation(run) {
   try {
     if (job.targetThreadId !== state.thread || job.accountKey !== accountKey(account)) return finish('failed', '当前会话或绑定已变化，本次未提交压缩。');
     run.codex = await ensureApp();
-    const { actual } = await configuredThread(run.codex, run.settings, job.targetThreadId);
+    const { actual } = await configuredThread(run.codex, run.settings, job.targetThreadId, {refreshSettings:true});
     run.permissions = actual; run.threadId = job.threadId = job.targetThreadId;
     run.controller.signal.throwIfAborted();
     job.stage = 'compacting'; job.compaction.phase = 'submitting'; await persist();
