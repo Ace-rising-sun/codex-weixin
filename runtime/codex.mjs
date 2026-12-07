@@ -1,3 +1,4 @@
+import packageInfo from '../package.json' with { type: 'json' };
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 
@@ -64,7 +65,7 @@ export class Codex {
     });
 
     this.ready = this.request('initialize', {
-      clientInfo: { name: 'codex_weixin', title: 'Codex Weixin', version: '0.10.1' },
+      clientInfo: { name: 'codex_weixin', title: 'Codex Weixin', version: packageInfo.version },
       capabilities: { experimentalApi: true },
     }).then(() => this.#write({ method: 'initialized' }));
   }
