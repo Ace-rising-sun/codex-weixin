@@ -21,8 +21,8 @@ export function findTask(state, key, id) {
 export function taskState(job) {
   if (job.status === 'supplement') return ({ pending: '等待补充', preparing: '补充媒体处理中', sending: '正在提交补充', accepted: '已加入原任务', rejected: '补充未接收', unknown: '补充投递未确认', local: '本机指令已处理' })[job.supplementStatus] || '补充已中断';
   if (job.status === 'pending') return '排队中';
-  if (job.status === 'running') return ({ media: '媒体处理中', approval: '等待审批（本人确认）', 'auto-review': '自动审查中', executing: '执行中', preparing: '结果附件准备中' })[job.stage] || '执行中';
-  const execution = job.status === 'failed' ? '执行失败' : job.status === 'interrupted' ? '已停止或中断' : approvalNeedsAttention(job) ? '本轮已回复 · 含受阻或未确认操作' : '结果已生成';
+  if (job.status === 'running') return ({ compacting: '上下文压缩中', media: '媒体处理中', approval: '等待审批（本人确认）', 'auto-review': '自动审查中', executing: '执行中', preparing: '结果附件准备中' })[job.stage] || '执行中';
+  const execution = job.compaction?.phase === 'unknown' ? '压缩结果未确认' : job.status === 'failed' ? '执行失败' : job.status === 'interrupted' ? '已停止或中断' : approvalNeedsAttention(job) ? '本轮已回复 · 含受阻或未确认操作' : '结果已生成';
   return execution + ' · ' + ({ pending: '等待回传', sending: '回传中', sent: '已提交发送', partial: '部分附件未送达或未确认', unknown: '投递未确认', failed: '回传失败' })[job.delivery || 'unknown'];
 }
 export async function attachmentState(output) {
@@ -45,7 +45,10 @@ export function recoverTasks(state, key) {
       if (['pending','preparing'].includes(job.supplementStatus)) { job.supplementStatus = 'rejected'; job.result = '后台重启，这条补充尚未提交，请重新发送。'; }
       job.finishedAt ||= Date.now();
     }
-    if (job.status === 'running') { job.status = 'interrupted'; job.stage = 'done'; }
+    if (job.status === 'running') {
+      if (job.operation === 'compact') { const unsent = job.compaction?.phase === 'prepared'; job.compaction = {...job.compaction,phase:unsent?'interrupted':'unknown',finishedAt:Date.now()}; job.result = unsent ? '后台重启，本次压缩尚未提交；原会话保留，可重新发送 /compact。' : '后台重启，压缩结果未确认；仍保留原会话，不会自动重新提交压缩。'; }
+      job.status = 'interrupted'; job.stage = 'done';
+    }
     for (const approval of job.approvals || []) {
       if (['queued', 'notifying', 'waiting', 'auto_reviewing'].includes(approval.status)) { approval.status = 'stopped'; approval.finishedAt = Date.now(); }
     }

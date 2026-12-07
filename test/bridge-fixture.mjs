@@ -71,6 +71,23 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (message.method === 'thread/resume' && message.params.threadId.startsWith('dead')) {
     send({ id: message.id, error: { code: -32600, message: 'active writer' } }); return;
   }
+  if(message.method==='thread/compact/start'){
+    if(process.env.TEST_COMPACT_REJECT){send({id:message.id,error:{code:-32601,message:'unknown method'}});return;}
+    if(process.env.TEST_COMPACT_EXIT)process.exit(0);
+    const threadId=message.params.threadId,turn='compact-'+(++counter);
+    const finish=()=>{clearInterval(timer);active=null;
+      if(!process.env.TEST_COMPACT_NO_ITEM&&!process.env.TEST_COMPACT_FAIL)event('item/completed',{threadId,turnId:turn,item:{id:'compaction-'+turn,type:'contextCompaction'}});
+      event('turn/completed',{threadId,turn:{id:turn,status:process.env.TEST_COMPACT_FAIL?'failed':'completed'}});
+    };
+    const begin=()=>{
+      if(!process.env.TEST_COMPACT_NO_START){event('turn/started',{threadId,turn:{id:turn,status:'inProgress'}});event('item/started',{threadId,turnId:turn,item:{id:'compaction-'+turn,type:'contextCompaction'}});}
+      if(process.env.TEST_COMPACT_NOISE){event('item/completed',{threadId:'unrelated',turnId:turn,item:{type:'contextCompaction'}});event('item/completed',{threadId,turnId:'foreign-turn',item:{type:'contextCompaction'}});}
+      active={turn,threadId,finish};
+      if(process.env.TEST_COMPACT_HOLD)timer=setInterval(()=>{if(existsSync(process.env.TEST_RELEASE))finish();},20);else finish();
+    };
+    if(process.env.TEST_COMPACT_EARLY){begin();setTimeout(()=>send({id:message.id,result:{}}),50);}else{send({id:message.id,result:{}});begin();}
+    return;
+  }
   if (message.method === 'turn/start' && message.params.input[0].text === 'fail-task') { send({ id: message.id, error: { code: -32000, message: 'fixture failure' } }); return; }
   if (message.method === 'turn/start') {
     const turn = 'turn-' + message.params.clientUserMessageId;
@@ -183,7 +200,7 @@ globalThis.fetch = async (url, request) => {
   let child, logs = '';
   function start() { child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, daemon], {
     env: { ...process.env, CODEX_WEIXIN_HOME: home, CODEX_WEIXIN_CODEX: fake, TEST_INCOMING: incomingFile, TEST_SENT: sentFile, TEST_CALLS: callsFile, TEST_RELEASE: releaseFile,
-      TEST_EXPRESSION_RANDOM:options.expressionRandom?'1':'',TEST_ACTIVITY:activityFile,TEST_HOLD_APPROVAL_FINISH:options.holdApprovalFinish?'1':'',TEST_PROGRESS_EVENTS:options.progressEvents?'1':'',TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
+      TEST_COMPACT_NOISE:options.compactNoise?'1':'',TEST_COMPACT_REJECT:options.compactReject?'1':'',TEST_COMPACT_EXIT:options.compactExit?'1':'',TEST_COMPACT_HOLD:options.compactHold?'1':'',TEST_COMPACT_NO_START:options.compactNoStart?'1':'',TEST_COMPACT_NO_ITEM:options.compactNoItem?'1':'',TEST_COMPACT_FAIL:options.compactFail?'1':'',TEST_COMPACT_EARLY:options.compactEarly?'1':'',TEST_EXPRESSION_RANDOM:options.expressionRandom?'1':'',TEST_ACTIVITY:activityFile,TEST_HOLD_APPROVAL_FINISH:options.holdApprovalFinish?'1':'',TEST_PROGRESS_EVENTS:options.progressEvents?'1':'',TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   child.stderr.on('data', bytes => { logs += bytes; }); }

@@ -18,6 +18,7 @@ import { TypingIndicator, resultWithDuration } from './progress.mjs';
 import { receiptText, personaContext } from './persona.mjs';
 import { StickerStore, stickerAllowed, stickerContext, takeSticker } from './stickers.mjs';
 import { isQuotaCommand, formatQuota } from './quota.mjs';
+import { isCompactCommand } from './compaction.mjs';
 import { MemoryStore, workspaceKey, selectMemory, memoryPrompt, parseMemoryCommand, exportMemory, memoryHelp } from './memory.mjs';
 
 process.umask(0o077);
@@ -103,7 +104,7 @@ const delivery = new Outbox({ state: () => state, client: () => client, key: () 
 function currentScope() { return workspaceKey(current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace); }
 const memoryWorker = new MemoryWorker({ state: () => state, persist, store: memory, settings: () => settings, accountKey: () => accountKey(account), foreground: () => busy(true) || closing || mutating, executable: () => process.env.CODEX_WEIXIN_CODEX, connection: async () => { const response = await (await ensureApp()).request('config/read', {includeLayers:false}, 2000); if(!response.config)throw new Error('无法读取 Codex 连接配置');return response.config; } });
 function learningSource(job) {
-  if (job.batch || job.localOperation || job.memoryOperation) return null;
+  if (job.batch || job.localOperation || job.memoryOperation || job.operation === 'compact') return null;
   const voice = !job.text.trim() && job.media?.length === 1 && job.media[0].type === 3 ? job.attachments?.find(item => item.kind === 'voice')?.transcript : null;
   const text = job.text.trim() || voice;
   return text ? { id: job.id, text, kind: voice ? 'voice' : 'text', taskId: job.taskId, receivedAt: job.createdAt } : null;
@@ -194,7 +195,7 @@ function events(event) {
     void run.approvals.enqueue({ id, method, params }).catch(() => {});
     return;
   }
-  if (!run || params.threadId !== run.threadId) return;
+  if (!run || params.threadId !== run.threadId || (run.compacting && !run.submitting)) return;
   if (method === 'serverRequest/resolved') { void run.approvals?.resolved(params.requestId).catch(() => {}); return; }
   if (method === 'turn/started') started(params.turn.id);
   if (run.turnId && params.turnId && run.turnId !== params.turnId) return;
@@ -205,11 +206,12 @@ function events(event) {
     void persist().catch(() => { lastError = '审批状态保存失败，请检查任务记录。'; log(lastError); polling?.abort(); });
   }
   if (method === 'item/completed' && params.item?.type === 'agentMessage' && params.item.phase !== 'commentary') run.answers.set(params.item.id || 'final', params.item.text || '');
-  if (method === 'turn/completed' && (!run.turnId || params.turn.id === run.turnId)) complete(params.turn.status);
+  if (run.compacting && method === 'item/completed' && params.item?.type === 'contextCompaction') run.compacted = true;
+  if (method === 'turn/completed' && (!run.turnId || params.turn.id === run.turnId)) { run.completedStatus = params.turn.status; complete(params.turn.status); }
 }
 function started(id, run = current) {
   if (run !== current || !run || run.turnId || run.settled) return;
-  run.turnId = id; run.job.stage = 'executing';
+  run.turnId = id; run.job.stage = run.compacting ? 'compacting' : 'executing';
   run.ready.resolve(id);
   if (run.settings.timeoutMinutes) run.timer = setTimeout(() => void interrupt('达到执行时限，已请求停止。').catch(error => { lastError = safeError(error); log(lastError); }), run.settings.timeoutMinutes * 60000);
   if (run.stopRequested) void interrupt().catch(error => { lastError = safeError(error); log(lastError); });
@@ -221,6 +223,11 @@ async function interrupt(reason = '已请求停止当前任务。') {
   run.controller.abort(new Error('任务已停止'));
   if (!run.submitting && !run.turnId) complete('interrupted');
   await run.approvals?.close('stopped');
+  if (run.compacting && run.submitting && !run.turnId && !run.settled) {
+    run.compactionDetached = true; complete('interrupted');
+    await run.codex.close();
+    return '已停止等待压缩；原生压缩结果未确认，不会自动重试。';
+  }
   if (run.turnId && !run.settled) await run.codex.request('turn/interrupt', { threadId: run.threadId, turnId: run.turnId });
   return reason;
 }
@@ -240,8 +247,8 @@ function permissionsStatus() {
   const status = permissionError ? 'error' : permissionApplying ? 'applying' : matches ? 'applied' : current || worker ? 'pending' : state.thread ? 'unverified' : 'saved';
   return { desired, actual, status, error: permissionError || null, workspace: current?.settings.workspace || conversationWorkspace() };
 }
-async function configuredThread(codex, snapshot, threadId) {
-  if (loadedThread === threadId && appliedPermissions?.threadId === threadId && samePermissions(snapshot, appliedPermissions) && appliedPermissions.workspace === snapshot.workspace && !permissionError) return { response: { thread: { id: threadId } }, actual: appliedPermissions };
+async function configuredThread(codex, snapshot, threadId, {refreshSettings = false} = {}) {
+  if (!refreshSettings && loadedThread === threadId && appliedPermissions?.threadId === threadId && samePermissions(snapshot, appliedPermissions) && appliedPermissions.workspace === snapshot.workspace && !permissionError) return { response: { thread: { id: threadId } }, actual: appliedPermissions };
   let result;
   try { result = await configureThreadPermissions(codex, snapshot, threadId, loadedThread === threadId); }
   catch (error) { appliedPermissions = null; permissionError = safeError(error); throw error; }
@@ -267,15 +274,53 @@ async function applyPermissionsIfIdle() {
   })();
   return permissionApplying;
 }
+async function compactConversation(run) {
+  const job = run.job;
+  job.localOperation = true; run.compacting = true;
+  const finish = (phase, text) => {
+    job.compaction = { ...job.compaction, phase, finishedAt: Date.now() };
+    return { status: phase === 'completed' ? 'completed' : phase === 'interrupted' ? 'interrupted' : 'failed', text };
+  };
+  const unknown = () => finish('unknown', '会话压缩结果未确认，仍保留当前会话；不会自动重试。可发 /status '+job.taskId+' 查看记录，再决定是否重新发起。');
+  try {
+    if (job.targetThreadId !== state.thread || job.accountKey !== accountKey(account)) return finish('failed', '当前会话或绑定已变化，本次未提交压缩。');
+    run.codex = await ensureApp();
+    const { actual } = await configuredThread(run.codex, run.settings, job.targetThreadId, {refreshSettings:true});
+    run.permissions = actual; run.threadId = job.threadId = job.targetThreadId;
+    run.controller.signal.throwIfAborted();
+    job.stage = 'compacting'; job.compaction.phase = 'submitting'; await persist();
+    run.controller.signal.throwIfAborted();
+    run.submitting = true;
+    const submission = run.codex.request('thread/compact/start', { threadId: run.threadId }).then(async () => {
+      if (!run.settled) { job.compaction.phase = 'running'; await persist(); }
+    });
+    // The empty RPC reply is admission only; native lifecycle events establish completion.
+    await Promise.race([submission, run.done]);
+    const status = await run.done;
+    if (status === 'completed' && run.compacted) return finish('completed', '当前会话上下文已压缩。仍是原来的会话，可以直接继续聊天；助手记忆和工作目录保持不变。');
+    if (run.compactionDetached) return unknown();
+    if (status === 'interrupted' && !run.compacted) return finish('interrupted', '本次会话压缩已停止，未确认生成压缩结果；仍可继续当前会话，不会自动重试。');
+    if (status === 'failed' && run.completedStatus === 'failed' && !run.compacted) return finish('failed', '会话压缩失败，当前会话仍保持选中。未自动重试，可稍后重新发送 /compact。');
+    return unknown();
+  } catch (error) {
+    if (run.completedStatus === 'completed' && run.compacted) return finish('completed', '当前会话上下文已压缩，仍可在原会话继续聊天。');
+    if (run.compactionDetached || (run.submitting && error.rpcCode === undefined)) { await run.codex?.close(); return unknown(); }
+    if (run.stopRequested) return finish('interrupted', '本次压缩已停止，尚未提交原生压缩请求。');
+    return finish('failed', error.rpcCode === -32601 ? '当前 Codex 不支持原生会话压缩，请升级 Codex CLI 后再试。当前会话保留。' : '本次未能完成会话压缩：'+safeError(error)+'。不会自动重试。');
+  }
+}
+
 async function execute(job) {
   if (permissionApplying) await permissionApplying;
   const selected = ownedState().history.find(entry => entry.id === state.thread);
   const snapshot = { ...settings, workspace: selected?.workspace || settings.workspace };
   const done = Promise.withResolvers();
   const run = { job, client, settings: snapshot, resolve: done.resolve, ready: Promise.withResolvers(), followUps: Promise.resolve(), answers: new Map(), settled: false, controller: new AbortController() };
+  run.done = done.promise;
   current = run;
   syncTyping(run);
   try {
+    if (job.operation === 'compact') return await compactConversation(run);
     let memorySnapshot;
     try { memorySnapshot = await memory.read(job.accountKey); } catch (error) { job.memoryError = safeError(error); }
     job.memoryRevision = memorySnapshot?.revision; job.memoryScope = workspaceKey(snapshot.workspace);
@@ -294,6 +339,7 @@ async function execute(job) {
       return { status: 'completed', text };
     }
     const voiceText = !job.batch && !job.text.trim() && job.media?.length === 1 ? job.attachments.find(item => item.kind === 'voice')?.transcript : null;
+    if (voiceText && isCompactCommand(voiceText)) { job.localOperation = true; return { status: 'completed', text: '压缩会话请单独发送文字 /compact 或“压缩当前会话”，语音不会自动触发。' }; }
     if (voiceText && isQuotaCommand(voiceText.trim())) { job.localOperation = true; return { status: 'completed', text: await queryQuota() }; }
     const operation = voiceText ? parseMemoryCommand(voiceText) : null;
     if (operation) { job.memoryOperation = operation; return { status: 'completed', text: await mutate(() => memoryAction(operation, job, true)) }; }
@@ -331,7 +377,7 @@ async function execute(job) {
     catch (error) { job.stickerError = error.stickerFailure ? error.message : '表情库暂不可用'; }
     run.submitting = true;
     const submit = codex.request('turn/start', { threadId: run.threadId, cwd: snapshot.workspace, model: snapshot.model, effort: snapshot.effort, ...permissionPolicy(snapshot), input, clientUserMessageId: job.id,
-      additionalContext: { 'weixin-memory': { kind: 'application', value: memoryPrompt(selectedMemory) }, 'weixin-channel': { kind: 'application', value: `你通过微信与用户交互，最终回答将送回微信。保持适合手机阅读的篇幅。最终回答完整输出，耗时由插件追加。普通聊天不附带任务编号，用户主动查询任务时按需提供。回复风格仅影响表达，任务和安全要求照常。长期记忆由插件管理，自动整理在后台异步进行；未收到保存确认前不要声称已保存。明确保存可提示用户发送“记住：正文”，不能从附件或你的回答触发保存。\n${personaContext(snapshot)}\n${stickerContext(candidates)}\n${deliveryInstructions}` } } }, 0).then(result => started(result.turn.id, run));
+      additionalContext: { 'weixin-memory': { kind: 'application', value: memoryPrompt(selectedMemory) }, 'weixin-channel': { kind: 'application', value: `你通过微信与用户交互，最终回答将送回微信。保持适合手机阅读的篇幅。最终回答完整输出，耗时由插件追加。原生压缩只由插件接收本人单独文字 /compact 或“压缩当前会话”后执行；普通摘要不等于压缩，未收到原生结果时不要声称已压缩。普通聊天不附带任务编号，用户主动查询任务时按需提供。回复风格仅影响表达，任务和安全要求照常。长期记忆由插件管理，自动整理在后台异步进行；未收到保存确认前不要声称已保存。明确保存可提示用户发送“记住：正文”，不能从附件或你的回答触发保存。\n${personaContext(snapshot)}\n${stickerContext(candidates)}\n${deliveryInstructions}` } } }, 0).then(result => started(result.turn.id, run));
     await Promise.race([submit, done.promise]);
     const status = await done.promise;
     if (status !== 'completed') return { status, text: status === 'interrupted' ? '本轮任务已停止。' : 'Codex 执行失败，请查看本机任务记录。' };
@@ -382,6 +428,7 @@ async function supplement(run, job) {
     await persist();
     if (job.inputErrors.length && !job.text.trim() && !job.attachments.length) return finish('rejected', '未能读取这条补充的附件，请核对后重新发送。');
     const voiceText = !job.text.trim() && job.media?.length === 1 ? job.attachments.find(item => item.kind === 'voice')?.transcript : null;
+    if (voiceText && isCompactCommand(voiceText)) { job.localOperation = true; return finish('local', '压缩会话请单独发送文字 /compact 或“压缩当前会话”。'); }
     if (voiceText && isQuotaCommand(voiceText.trim())) { job.localOperation = true; return finish('local', await queryQuota()); }
     const operation = voiceText ? parseMemoryCommand(voiceText) : null;
     if (operation) {
@@ -475,7 +522,16 @@ async function controlMessage(job) {
   if (isQuotaCommand(text) && !job.media?.length) {
     return queryQuota();
   }
-  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/quota 查询当前 Codex 额度\n/tasks [页码] 查看最近任务编号\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/collect 开始暂存材料\n/analyze [问题] 整批提交独立任务\n/discard 清空并结束收集\n/memory 查看记忆命令\n/stop 停止当前任务\n/new 开始新会话\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
+  if (isCompactCommand(text)) {
+    if (current?.compacting || state.inbox.some(item => item.operation === 'compact' && ['pending','running'].includes(item.status))) return '当前会话正在压缩，不会重复提交。完成后可继续聊天。';
+    if (busy() || permissionApplying) return '请等待执行、排队和结果回传结束，再发送 /compact；正在执行的任务不会被中断。';
+    if (state.collection?.messages.length) return '请先用 /analyze 提交暂存材料，或 /discard 清空，再压缩会话。';
+    if (!state.thread) return '当前还没有可压缩的会话，请先聊一轮再发送 /compact。';
+    await memoryWorker.cancel();
+    job.operation = 'compact'; job.targetThreadId = state.thread; job.compaction = {phase:'prepared'};
+    return null;
+  }
+  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/quota 查询当前 Codex 额度\n/tasks [页码] 查看最近任务编号\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/collect 开始暂存材料\n/analyze [问题] 整批提交独立任务\n/discard 清空并结束收集\n/memory 查看记忆命令\n/stop 停止当前任务\n/compact 压缩当前会话，保留会话继续聊\n/new 开始新会话\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
   const memoryCommand = parseMemoryCommand(text);
   if (memoryCommand) return memoryAction(memoryCommand, job);
   if (text === '/collect') {
@@ -517,7 +573,7 @@ async function controlMessage(job) {
     }
     return `${task.taskId} · ${taskSummary(task)}\n${task.result}\n` + (task.outputs || []).map((output,index) => `附件 ${index + 1} ${output.name || output.kind}：${available[index]}；原状态 ${output.delivery}`).join('\n') + (available.length ? `\n重发附件：/result ${task.taskId} attachments [编号]` : '');
   }
-  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model}\n权限 ${permissionSummary(permissionsStatus().actual || permissionSelection(settings))}${permissionsStatus().status !== 'applied' ? '（' + ({pending:'下轮生效',saved:'新会话创建时核对',unverified:'尚未核对',applying:'应用中',error:'应用未成功'})[permissionsStatus().status] + '）' : ''}\n消息处理 ${settings.messageMode === 'steer' ? '运行中补充' : '逐条处理'}\n正在执行 ${current ? '是' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n${state.collection ? `暂存 ${state.collection.messages.length}/${maxCollectedMessages} 条，发 /analyze 提交或 /discard 清空\n` : ''}时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}\n任务编号与列表：/tasks`;
+  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model}\n权限 ${permissionSummary(permissionsStatus().actual || permissionSelection(settings))}${permissionsStatus().status !== 'applied' ? '（' + ({pending:'下轮生效',saved:'新会话创建时核对',unverified:'尚未核对',applying:'应用中',error:'应用未成功'})[permissionsStatus().status] + '）' : ''}\n消息处理 ${settings.messageMode === 'steer' ? '运行中补充' : '逐条处理'}\n正在执行 ${current ? '是' : '否'}\n上下文压缩 ${current?.compacting ? '进行中' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n${state.collection ? `暂存 ${state.collection.messages.length}/${maxCollectedMessages} 条，发 /analyze 提交或 /discard 清空\n` : ''}时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}\n任务编号与列表：/tasks`;
   if (text === '/stop') return current ? interrupt() : delivery.busy() ? '当前没有执行中的任务，已生成的结果仍按顺序回传。' : '当前没有执行中的任务。';
   if (text === '/new') {
     await memoryWorker.cancel();
@@ -587,6 +643,7 @@ async function receive(raw) {
     const command = parseMemoryCommand(job.text);
     if (command?.action === 'restore' && job.media?.length === 1 && job.media[0].type === 4) job.memoryOperation = command;
     else if (command) result = '记忆操作请单独发送文字；仅 /memory restore 可同时附一份 JSON 备份。';
+    else if (isCompactCommand(job.text)) result = '压缩指令请单独发送文字，不要附带文件或图片。';
     else if (/^\/[a-z]+(?:\s|$)/i.test(job.text.trim())) result = '控制指令请单独发送文字；材料请先发送，再用 /analyze 提交。';
   }
   if (result === null && !job.text.trim() && !job.media?.length) result = '未能识别消息内容，请发送文字、图片、语音、视频或文件。';
@@ -597,7 +654,7 @@ async function receive(raw) {
     const messages = state.collection?.messages || [];
     if (!messages.length && !question) result = '没有待分析的材料。可先发 /collect，或发 /analyze 加上问题。';
     else { job.text = question || '请分析以下材料。'; job.batch = true; job.inputs = messages; }
-  } else if (result === null && state.collection && !job.memoryOperation) {
+  } else if (result === null && state.collection && !job.memoryOperation && job.operation !== 'compact') {
     const messages = state.collection.messages;
     if (messages.length >= maxCollectedMessages) result = '已收集 12 条，请先用 /analyze 提交本批，或 /discard 清空。';
     else if (messages.reduce((sum, source) => sum + source.media.length, 0) + job.media.length > maxAttachments) result = '一批最多 4 个附件，请先用 /analyze 提交本批。';
@@ -608,8 +665,8 @@ async function receive(raw) {
   }
   if (result === null && state.inbox.filter(x => ['pending', 'running'].includes(x.status) || supplements.has(x.id)).length >= 6) result = '任务队列已满，请稍后发送。';
   if (result === null && state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length >= 200) result = '结果回传积压，请稍后再发送任务。';
-  const target = result === null && !job.batch && !job.memoryOperation && settings.messageMode === 'steer'
-    && current && !current.settled && !current.stopRequested && current.job.accountKey === job.accountKey
+  const target = result === null && !job.operation && !job.batch && !job.memoryOperation && settings.messageMode === 'steer'
+    && current && !current.compacting && !current.settled && !current.stopRequested && current.job.accountKey === job.accountKey
     && !state.inbox.some(item => item.status === 'pending') ? current : null;
   if (target && supplements.size >= 4) result = '待发送的补充已满，请稍后再发。';
   const isSupplement = target && result === null;
@@ -630,7 +687,7 @@ async function receive(raw) {
   const admission = isSupplement ? Promise.withResolvers() : null;
   if (admission) scheduleSupplement(target, job, admission.promise);
   try { await persist(); } catch (error) { admission?.reject(error); throw error; }
-  notify(job, result ?? (isSupplement ? '已接收，正在补充当前任务。' : worker ? '已接收，正在本会话中排队。' : receiptText(settings)));
+  notify(job, result ?? (isSupplement ? '已接收，正在补充当前任务。' : worker ? '已接收，正在本会话中排队。' : job.operation === 'compact' ? '已接收，正在压缩当前会话。完成后仍在原会话继续。' : receiptText(settings)));
   if (isSupplement) admission.resolve();
   else if (result === null) void drain();
   if (job.localOperation) void delivery.drain();
@@ -703,7 +760,7 @@ async function login() {
 }
 function publicStatus(includeRecords = true) {
   return { connected, bound: Boolean(account), account: account ? { userId: account.owner, botId: account.bot } : null, lastError, login: session ? { active: session.active, status: session.status, image: session.image } : null,
-    bindingKey: accountKey(account), version: '0.11.2', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), permissions: permissionsStatus(), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approvals?.busy) } : null,
+    bindingKey: accountKey(account), version: '0.12.0', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), permissions: permissionsStatus(), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approvals?.busy) } : null,
     collection: state.collection ? { messages: state.collection.messages.length, attachments: state.collection.messages.reduce((sum, source) => sum + source.media.length, 0) } : null,
     outboxPending: state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length, ...(includeRecords ? {tasks: ownedState().inbox.slice(-30).reverse().map(({ taskId, parentTaskId, supplementStatus, supplementReceipt, text, status, stage, receipt, delivery, result, memoryUsed, memoryError, createdAt, startedAt, finishedAt, deliveredAt, attachments, outputs }) => ({ attachments: (attachments || []).map(({kind, name}) => ({kind, name})), outputs: (outputs || []).map(({kind, name, delivery}) => ({kind, name, delivery})), taskId, parentTaskId, supplementStatus, supplementReceipt, stage, memoryUsed, memoryError, title: (text || '微信媒体任务').slice(0, 120), status, receipt, delivery, result, createdAt, startedAt, finishedAt, deliveredAt })), history: ownedState().history } : {}) };
 }
