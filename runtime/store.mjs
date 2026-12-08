@@ -19,13 +19,16 @@ export async function save(name, value) {
   await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
   await rename(temporary, file);
 }
-export const defaults = { workspace: homedir(), model: 'gpt-6.2-sol', effort: 'high', roleName: '', emojiEnabled: false, stickersEnabled: false, receiptTemplate: defaultReceipt, persona: '表达自然，先回答结果。清楚说明实际完成的工作与待确认事项。', timeoutMinutes: 0, messageMode: 'immediate', sandbox: 'read-only', approvalsReviewer: 'user', maxMediaMb: 20, memoryDirectory: join(home, 'memory'), memoryCapacity: 100, autoMemory: false };
+export const defaults = { workspace: homedir(), workspaces: [], model: 'gpt-6.2-sol', effort: 'high', roleName: '', emojiEnabled: false, stickersEnabled: false, receiptTemplate: defaultReceipt, persona: '表达自然，先回答结果。清楚说明实际完成的工作与待确认事项。', timeoutMinutes: 0, messageMode: 'immediate', sandbox: 'read-only', approvalsReviewer: 'user', maxMediaMb: 20, memoryDirectory: join(home, 'memory'), memoryCapacity: 100, autoMemory: false };
 export async function validateSettings(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('设置格式无效');
   const result = { ...defaults, ...value };
   if (!isAbsolute(result.workspace) || !(await stat(result.workspace)).isDirectory()) throw new Error('请选择存在的绝对工作目录');
+  if (!Array.isArray(result.workspaces) || result.workspaces.length > 20 || result.workspaces.some(p=>typeof p!=='string' || !isAbsolute(p))) throw new Error('工作区列表最多 20 个绝对目录');
+  for (const path of result.workspaces) if (!(await stat(path)).isDirectory()) throw new Error('工作区目录不存在');
+  result.workspaces = [...new Set(result.workspaces)];
   if (typeof result.model !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(result.model)) throw new Error('模型 ID 无效');
-  if (!['low', 'medium', 'high', 'xhigh'].includes(result.effort)) throw new Error('推理强度无效');
+  if (typeof result.effort !== 'string' || !/^[a-z][a-z0-9_-]{0,29}$/u.test(result.effort)) throw new Error('推理强度无效');
   if (!Number.isInteger(result.timeoutMinutes) || result.timeoutMinutes < 0 || result.timeoutMinutes > 1440) throw new Error('执行时限应为 0 到 1440 分钟');
   if (!['immediate', 'steer'].includes(result.messageMode)) throw new Error('消息处理方式无效');
   if (!['read-only', 'workspace-write', 'danger-full-access'].includes(result.sandbox)) throw new Error('执行权限无效');

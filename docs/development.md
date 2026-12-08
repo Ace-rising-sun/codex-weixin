@@ -107,3 +107,10 @@ MCP App 不依赖 window.prompt/confirm/alert。破坏性操作通过 app-view �
 `/compact` 与 `isCompactCommand` 白名单仅从本人独立文字准入。空闲时将 operation=compact、targetThreadId、prepared 状态与去重记录一起持久化，再由既有执行队列运行。执行前复用 configuredThread 刷新工作目录、独立模型与权限（不因权限缓存命中而跳过模型刷新），提交原生 `thread/compact/start` 前保存 submitting。空 RPC 响应仅代表受理；需要同会话/同轮次的 contextCompaction 条目完成和 turn/completed 才报告成功。
 
 压缩复用 current/worker、typing、时限、停止与结果队列，禁止将普通补充送入压缩轮次；后续消息仍按顺序执行。不向模型发送“请总结”代替原生压缩，不注入新的记忆，也不触发后台记忆学习。执行/提交结果未确认时不自动重试；连接状态不确定须先关闭旧 app-server，后续任务才能恢复原会话。重启对运行中的 submitted 状态记录 unknown，已确认未提交的 prepared 记录 interrupted，均不重新提交。
+
+
+### 微信控制与原生问题
+
+`naturalControl` 仅识别本人单独文字的完整表达，和 slash 指令进入同一 `controlMessage`。`ChatControls` 通过既有 save/switchWorkspace 接入串行控制入口；模型读取为原生 model/list 分页，目录限于设置和当前账号已有历史。M/W/C 选择快照存入 state.chatChoices，绑定账号/配置摘要、10 分钟有效期；不能由模型输出或附件执行。
+
+`QuestionQueue` 与审批队列分离，按原生请求串行、组内逐题。问题码逐题更换，答案仅保存在活跃请求内，全部回答后写入 submitting 并一次提交 ToolRequestUserInputResponse。过期、撤回、停止、格式/敏感输入不支持及问题投递未知均不代答；服务器已撤回的请求不再写回。任务记录只保留问题摘要、数量与状态。进程重启清理待回答状态，submitting 记为 response_unknown；任何状态均不重新执行任务。typing 在等待问题时暂停；普通任务排队、权限核对、持久结果和回传队列保持既有边界。

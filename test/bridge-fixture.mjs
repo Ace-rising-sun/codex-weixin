@@ -24,6 +24,7 @@ export async function fixture(t, options = {}) {
   const fake = join(home, 'codex.cjs');
   await writeFile(fake, `
 const { createInterface } = require('node:readline');
+const {randomUUID}=require('node:crypto');
 const { appendFileSync, existsSync } = require('node:fs');
 if(process.argv.includes('exec')){
  const parent=process.ppid;const watch=setInterval(()=>{if(process.ppid!==parent)process.exit(0);try{process.kill(parent,0);}catch(error){if(error.code==='ESRCH')process.exit(0);}},50);watch.unref();
@@ -48,11 +49,17 @@ createInterface({ input: process.stdin }).on('line', line => {
     if (message.result?.decision !== 'accept') approvalDeclined = true;
     outstandingApprovals.delete(message.id); if (!outstandingApprovals.size && finishApproval) finishApproval(); return;
   }
+  if(message.id===950 && !message.method){if(active)active.finish();return;}
   let result = {};
+  if(message.method==='model/list') {
+    if(process.env.TEST_FAIL_MODELS){send({id:message.id,error:{code:-32000,message:'unavailable'}});return;}
+    result={data:[{model:'gpt-6.2-sol',displayName:'Sol',supportedReasoningEfforts:[{reasoningEffort:'low'},{reasoningEffort:'high'}],defaultReasoningEffort:'high'},
+      {model:'fixture-fast',displayName:'Fast',supportedReasoningEfforts:[{reasoningEffort:'minimal'},{reasoningEffort:'max'}],defaultReasoningEffort:'minimal'}]};
+  }
   if(message.method==='config/read')result={config:{model_provider:'openai'}};
   if (['thread/start','thread/resume'].includes(message.method)) {
     const p = message.params;
-    const id=p.threadId || '10000000-0000-0000-0000-' + String(++counter).padStart(12, '0');
+    const id=p.threadId || randomUUID();
     const previous=threadSettings.get(id);
     result = previous && (process.env.TEST_RETAIN_RESUME || !p.sandbox) ? previous : { thread: {id}, cwd:p.cwd,
       approvalsReviewer:p.approvalsReviewer,approvalPolicy:p.approvalPolicy,
@@ -110,6 +117,12 @@ createInterface({ input: process.stdin }).on('line', line => {
         outstandingApprovals.add(id);
         send({ id, method:'item/commandExecution/requestApproval',params:{threadId,turnId:turn,reason:'读取项目依赖信息 '+id,cwd:process.cwd(),command:'fixture command with token=fixture-sensitive-value'} });
       }
+    }
+    else if(message.params.input[0].text === 'question-task') {
+      send({id:950,method:'item/tool/requestUserInput',params:{threadId,turnId:turn,itemId:'q',isBlocking:true,questions:[
+        {id:'strategy',header:'方案',question:'请选择实现方案',options:[{label:'最小调整',description:'保留结构'},{label:'完整调整',description:'整理实现'}],isOther:false},
+        {id:'detail',header:'补充',question:'还有什么要求',isOther:true,options:null}
+      ]}});
     }
     else if(message.params.input[0].text === 'auto-review-task') {
       event('item/autoApprovalReview/started',{threadId,turnId:turn,reviewId:'review-'+turn,review:{status:'inProgress'}});
@@ -181,6 +194,7 @@ globalThis.fetch = async (url, request) => {
   if (url.includes('sendmessage')) {
     const text = body.msg.item_list[0]?.text_item?.text || '';
     await appendFile(process.env.TEST_SENT, JSON.stringify(body.msg) + '\\n');
+    if(text.startsWith('请回答')&&process.env.TEST_FAIL_QUESTION_PROMPT)throw new Error('question delivery unknown');
     if(text.startsWith('任务等待批准')&&process.env.TEST_FAIL_APPROVAL_PROMPT)throw new Error('approval delivery unknown');
     if (text.startsWith('已接收') && !receipts++ && process.env.TEST_HOLD_RECEIPT) {
       while (true) {
@@ -200,7 +214,7 @@ globalThis.fetch = async (url, request) => {
   let child, logs = '';
   function start() { child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, daemon], {
     env: { ...process.env, CODEX_WEIXIN_HOME: home, CODEX_WEIXIN_CODEX: fake, TEST_INCOMING: incomingFile, TEST_SENT: sentFile, TEST_CALLS: callsFile, TEST_RELEASE: releaseFile,
-      TEST_COMPACT_NOISE:options.compactNoise?'1':'',TEST_COMPACT_REJECT:options.compactReject?'1':'',TEST_COMPACT_EXIT:options.compactExit?'1':'',TEST_COMPACT_HOLD:options.compactHold?'1':'',TEST_COMPACT_NO_START:options.compactNoStart?'1':'',TEST_COMPACT_NO_ITEM:options.compactNoItem?'1':'',TEST_COMPACT_FAIL:options.compactFail?'1':'',TEST_COMPACT_EARLY:options.compactEarly?'1':'',TEST_EXPRESSION_RANDOM:options.expressionRandom?'1':'',TEST_ACTIVITY:activityFile,TEST_HOLD_APPROVAL_FINISH:options.holdApprovalFinish?'1':'',TEST_PROGRESS_EVENTS:options.progressEvents?'1':'',TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
+      TEST_FAIL_QUESTION_PROMPT:options.failQuestionPrompt?'1':'',TEST_FAIL_MODELS:options.failModels?'1':'',TEST_COMPACT_NOISE:options.compactNoise?'1':'',TEST_COMPACT_REJECT:options.compactReject?'1':'',TEST_COMPACT_EXIT:options.compactExit?'1':'',TEST_COMPACT_HOLD:options.compactHold?'1':'',TEST_COMPACT_NO_START:options.compactNoStart?'1':'',TEST_COMPACT_NO_ITEM:options.compactNoItem?'1':'',TEST_COMPACT_FAIL:options.compactFail?'1':'',TEST_COMPACT_EARLY:options.compactEarly?'1':'',TEST_EXPRESSION_RANDOM:options.expressionRandom?'1':'',TEST_ACTIVITY:activityFile,TEST_HOLD_APPROVAL_FINISH:options.holdApprovalFinish?'1':'',TEST_PROGRESS_EVENTS:options.progressEvents?'1':'',TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   child.stderr.on('data', bytes => { logs += bytes; }); }
