@@ -19,11 +19,12 @@ const tools = [
   { name:'weixin.tasks.list', title:'读取任务记录', inputSchema:object({query:{type:'string',maxLength:120},filter:{type:'string',enum:['all','active','attention','finished']},page:{type:'integer',minimum:1,maximum:1000}}), annotations:{readOnlyHint:true}, _meta:appOnly },
   { name:'weixin.tasks.detail', title:'读取任务结果', inputSchema:{...object({id:{type:'string'}}),required:['id']}, annotations:{readOnlyHint:true}, _meta:appOnly },
   { name:'weixin.settings.status', title:'读取设置状态', inputSchema:object({}), annotations:{readOnlyHint:true}, _meta:appOnly },
+  { name:'weixin.models', title:'读取可用 Codex 模型',inputSchema:object({}),annotations:{readOnlyHint:true},_meta:appOnly },
   { name: 'weixin.history.list', title: '读取会话历史', inputSchema: object({}), annotations: { readOnlyHint: true }, _meta: appOnly },
   { name: 'weixin.status', title: '读取微信状态', inputSchema: object({}), annotations: { readOnlyHint: true }, _meta: appOnly },
   ...['login', 'cancelLogin', 'reconnect', 'logout', 'stop'].map(action => ({ name: 'weixin.' + action, title: ({ login: '本人扫码连接微信', cancelLogin: '取消扫码', reconnect: '重新连接', logout: '解除微信绑定', stop: '停止当前任务' })[action], inputSchema: object({}), annotations: { destructiveHint: action === 'logout' }, _meta: appOnly })),
   { name: 'weixin.pin', title: '提交手机验证码', inputSchema: { ...object({ pin: { type: 'string', pattern: '^\\d{4,12}$' } }), required: ['pin'] }, _meta: appOnly },
-  { name: native.updateTool, title: '保存微信设置', inputSchema: { ...object({ workspace: { type: 'string' }, model: { type: 'string' }, effort: { type: 'string' }, roleName: { type:'string',maxLength:30 }, emojiEnabled: { type:'boolean' }, stickersEnabled: { type:'boolean' }, receiptTemplate: { type:'string',minLength:1,maxLength:200 }, persona: { type: 'string' }, timeoutMinutes: { type: 'integer', minimum: 0, maximum: 1440 }, messageMode: { type: 'string', enum: ['immediate', 'steer'] }, sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] }, approvalsReviewer: { type: 'string', enum: ['user', 'auto_review'] }, maxMediaMb: { type: 'integer', minimum: 1, maximum: 100 }, memoryDirectory: { type: 'string' }, memoryCapacity: { type: 'integer', minimum: 1, maximum: 1000 }, autoMemory: { type: 'boolean' } }), required: ['workspace', 'model', 'effort', 'persona', 'timeoutMinutes', 'sandbox'] }, _meta: appOnly },
+  { name: native.updateTool, title: '保存微信设置', inputSchema: { ...object({ workspace: { type: 'string' }, workspaces:{type:'array',items:{type:'string'},maxItems:20}, model: { type: 'string' }, effort: { type: 'string' }, roleName: { type:'string',maxLength:30 }, emojiEnabled: { type:'boolean' }, stickersEnabled: { type:'boolean' }, receiptTemplate: { type:'string',minLength:1,maxLength:200 }, persona: { type: 'string' }, timeoutMinutes: { type: 'integer', minimum: 0, maximum: 1440 }, messageMode: { type: 'string', enum: ['immediate', 'steer'] }, sandbox: { type: 'string', enum: ['read-only', 'workspace-write', 'danger-full-access'] }, approvalsReviewer: { type: 'string', enum: ['user', 'auto_review'] }, maxMediaMb: { type: 'integer', minimum: 1, maximum: 100 }, memoryDirectory: { type: 'string' }, memoryCapacity: { type: 'integer', minimum: 1, maximum: 1000 }, autoMemory: { type: 'boolean' } }), required: ['workspace', 'model', 'effort', 'persona', 'timeoutMinutes', 'sandbox'] }, _meta: appOnly },
   { name: 'weixin.stickers.list', title:'读取本人表情库', inputSchema:object({}), annotations:{readOnlyHint:true}, _meta:appOnly },
   { name: 'weixin.stickers.upload', title:'上传本人表情图片', inputSchema:{...object({bindingKey:{type:'string'},requestId:{type:'string'},name:{type:'string',minLength:1,maxLength:40},data:{type:'string',maxLength:6990508}}),required:['bindingKey','requestId','name','data']}, _meta:appOnly },
   { name: 'weixin.stickers.change', title:'管理本人表情库', inputSchema:{...object({bindingKey:{type:'string'},id:{type:'string'},action:{type:'string',enum:['rename','delete']},name:{type:'string',minLength:1,maxLength:40}}),required:['bindingKey','id','action']}, _meta:appOnly },
@@ -38,6 +39,7 @@ async function call(name, args) {
   if(name === 'weixin.tasks.list')return control('tasks', args);
   if(name === 'weixin.tasks.detail')return control('task', args);
   if(name === 'weixin.settings.status')return control('settingsStatus');
+  if(name==='weixin.models')return control('models');
   if (name === 'weixin.history.list') return control('history');
   if (name === 'weixin.history.open') {
     const data = await control('history');
@@ -52,8 +54,8 @@ async function call(name, args) {
 async function dispatch(method, params) {
   const extension = { 'openai/settings': native };
   const capabilities = { tools: {}, resources: {}, extensions: extension };
-  if (method === 'server/discover') return { resultType: 'complete', supportedVersions: ['2026-07-28', '2025-11-25'], ttlMs: 0, cacheScope: 'private', _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'weixin-settings', version: '0.12.0' } }, capabilities };
-  if (method === 'initialize') return { protocolVersion: params.protocolVersion, serverInfo: { name: 'weixin-settings', version: '0.12.0' }, capabilities: { ...capabilities, experimental: extension } };
+  if (method === 'server/discover') return { resultType: 'complete', supportedVersions: ['2026-07-28', '2025-11-25'], ttlMs: 0, cacheScope: 'private', _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'weixin-settings', version: '0.13.0' } }, capabilities };
+  if (method === 'initialize') return { protocolVersion: params.protocolVersion, serverInfo: { name: 'weixin-settings', version: '0.13.0' }, capabilities: { ...capabilities, experimental: extension } };
   if (method === 'ping') return {};
   if (method === 'tools/list') return { tools };
   if (method === 'resources/list') return { resources: [resource, historyResource, tasksResource] };

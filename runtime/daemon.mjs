@@ -19,6 +19,8 @@ import { receiptText, personaContext } from './persona.mjs';
 import { StickerStore, stickerAllowed, stickerContext, takeSticker } from './stickers.mjs';
 import { isQuotaCommand, formatQuota } from './quota.mjs';
 import { isCompactCommand } from './compaction.mjs';
+import { QuestionQueue, questionLabels, questionNeedsAttention } from './questions.mjs';
+import { ChatControls, naturalControl, modelCatalog, conversationPreview } from './chat-controls.mjs';
 import { MemoryStore, workspaceKey, selectMemory, memoryPrompt, parseMemoryCommand, exportMemory, memoryHelp } from './memory.mjs';
 
 process.umask(0o077);
@@ -77,7 +79,7 @@ function createClient(binding) {
     if (submission.status !== 'sending') log('微信回传 ' + JSON.stringify(submission));
   });
 }
-function safeError(error) { return error.permissionFailure || error.memoryFailure || error.mediaFailure ? error.message : error.writerBusy ? '该 Codex 会话正由桌面端占用，请释放后重发，或发送 /new 开始新会话。' : error.code ? `微信接口错误 ${error.code}` : error.message?.startsWith('Codex') ? error.message : '操作失败，请在设置里查看连接状态。'; }
+function safeError(error) { return error.permissionFailure || error.memoryFailure || error.mediaFailure || error.controlFailure ? error.message : error.writerBusy ? '该 Codex 会话正由桌面端占用，请释放后重发，或发送 /new 开始新会话。' : error.code ? `微信接口错误 ${error.code}` : error.message?.startsWith('Codex') ? error.message : '操作失败，请在设置里查看连接状态。'; }
 async function deliver(job, text, options) { await client.send(job.sender, state.replyContext || job.context, text, options); }
 function notify(job, text, field = 'receipt') {
   // Receipt I/O must not hold the receive/mutation lane or delay model execution.
@@ -176,7 +178,7 @@ async function memoryAction(operation, job, fromVoice = false) {
 }
 
 function syncTyping(run) {
-  if (!run || current !== run || closing || run.finished || run.stopRequested || ['approval', 'auto-review'].includes(run.job.stage)) {
+  if (!run || current !== run || closing || run.finished || run.stopRequested || ['approval', 'auto-review', 'question'].includes(run.job.stage)) {
     typing.stop(run); return;
   }
   typing.start(run, run.client, run.job, () => state.replyContext || run.job.context);
@@ -186,6 +188,9 @@ function events(event) {
   const { id, method, params = {} } = event;
   const run = current;
   if (id !== undefined) {
+    if (method === 'item/tool/requestUserInput' && run && !run.stopRequested && !run.settled && params.threadId === run.threadId && (!params.turnId || !run.turnId || params.turnId === run.turnId) && run.questions) {
+      void run.questions.enqueue({id,params}).catch(() => {}); return;
+    }
     if (!run || params.threadId !== run.threadId || (params.turnId && run.turnId && params.turnId !== run.turnId) || run.stopRequested || !approvalMethods.has(method) || !run.approvals) {
       if (approvalMethods.has(method)) app.respond(id, method === 'item/permissions/requestApproval' ? { permissions: {}, scope: 'turn' } : { decision: 'decline' });
       else if (method === 'item/tool/requestUserInput') app.respond(id, { answers: {} });
@@ -196,12 +201,12 @@ function events(event) {
     return;
   }
   if (!run || params.threadId !== run.threadId || (run.compacting && !run.submitting)) return;
-  if (method === 'serverRequest/resolved') { void run.approvals?.resolved(params.requestId).catch(() => {}); return; }
+  if (method === 'serverRequest/resolved') { void run.approvals?.resolved(params.requestId).catch(() => {}); void run.questions?.resolved(params.requestId).catch(() => {}); return; }
   if (method === 'turn/started') started(params.turn.id);
   if (run.turnId && params.turnId && run.turnId !== params.turnId) return;
   if (/^item\/(?:autoApprovalReview|guardianApprovalReview)\/(?:started|completed)$/u.test(method)) {
     recordAutoReview(run.job, params);
-    run.job.stage = run.approvals?.busy ? 'approval' : run.job.approvals?.some(item => item.status === 'auto_reviewing') ? 'auto-review' : 'executing';
+    run.job.stage = run.questions?.busy ? 'question' : run.approvals?.busy ? 'approval' : run.job.approvals?.some(item => item.status === 'auto_reviewing') ? 'auto-review' : 'executing';
     syncTyping(run);
     void persist().catch(() => { lastError = '审批状态保存失败，请检查任务记录。'; log(lastError); polling?.abort(); });
   }
@@ -222,6 +227,7 @@ async function interrupt(reason = '已请求停止当前任务。') {
   run.stopRequested = true; typing.stop(run);
   run.controller.abort(new Error('任务已停止'));
   if (!run.submitting && !run.turnId) complete('interrupted');
+  await run.questions?.close('stopped');
   await run.approvals?.close('stopped');
   if (run.compacting && run.submitting && !run.turnId && !run.settled) {
     run.compactionDetached = true; complete('interrupted');
@@ -339,6 +345,7 @@ async function execute(job) {
       return { status: 'completed', text };
     }
     const voiceText = !job.batch && !job.text.trim() && job.media?.length === 1 ? job.attachments.find(item => item.kind === 'voice')?.transcript : null;
+    if (voiceText && (naturalControl(voiceText) || /^\/(?:model|effort|reasoning|dir|search|preview|rename|answer|use|new)(?:\s|$)/u.test(voiceText))) {job.localOperation=true;return {status:'completed',text:'识别到会话控制，请核对后单独发送文字：'+(naturalControl(voiceText)||voiceText)};}
     if (voiceText && isCompactCommand(voiceText)) { job.localOperation = true; return { status: 'completed', text: '压缩会话请单独发送文字 /compact 或“压缩当前会话”，语音不会自动触发。' }; }
     if (voiceText && isQuotaCommand(voiceText.trim())) { job.localOperation = true; return { status: 'completed', text: await queryQuota() }; }
     const operation = voiceText ? parseMemoryCommand(voiceText) : null;
@@ -366,11 +373,15 @@ async function execute(job) {
     await persist();
     run.threadId = state.thread;
     run.approvals = new ApprovalQueue({ job, codex, deliver: (text, options) => deliver(job, text, options), persist,
-      changed: busy => { if (!run.settled) job.stage = busy ? 'approval' : job.approvals?.some(item => item.status === 'auto_reviewing') ? 'auto-review' : 'executing'; syncTyping(run); },
+      changed: busy => { if (!run.settled) job.stage = run.questions?.busy ? 'question' : busy ? 'approval' : job.approvals?.some(item => item.status === 'auto_reviewing') ? 'auto-review' : 'executing'; syncTyping(run); },
       failed: () => {
         lastError = '审批状态保存或处理失败，请查看任务记录；不会自动批准。'; log(lastError); polling?.abort();
         if (!run.stopRequested && current === run) void interrupt('审批处理失败，已请求停止本轮。').catch(() => log('审批失败后未能确认停止，请检查 Codex 连接。'));
       },
+    });
+    run.questions = new QuestionQueue({ job, codex, deliver:(text,options)=>deliver(job,text,options), persist,
+      changed:()=>{if(!run.settled)job.stage=run.questions?.busy?'question':run.approvals?.busy?'approval':'executing';syncTyping(run);},
+      failed:()=>{lastError='问题状态保存或提交失败，已请求停止本轮；不会代选答案。';log(lastError);polling?.abort();if(current===run&&!run.stopRequested)void interrupt().catch(()=>log('问题失败后停止未确认'));},
     });
     let candidates = [];
     try { if (stickerAllowed(snapshot, state.inbox, job.accountKey)) { const entries = (await stickers.read(job.accountKey)).entries; const last = state.inbox.findLast(j => j.accountKey === job.accountKey && j.stickerId)?.stickerId; candidates = entries.length > 1 ? entries.filter(e => e.id !== last) : entries; } }
@@ -395,7 +406,7 @@ async function execute(job) {
     }
     job.outputs = prepared.outputs;
     job.mediaErrors = [...(job.inputErrors || []), ...prepared.errors];
-    const notes = [...job.mediaErrors.map(message => `附件提示：${message}`), ...(job.memoryError ? [`记忆提示：${job.memoryError}；本轮继续执行。`] : []), approvalResultNote(job)].filter(Boolean).join('\n');
+    const notes = [...job.mediaErrors.map(message => `附件提示：${message}`), ...(job.memoryError ? [`记忆提示：${job.memoryError}；本轮继续执行。`] : []), approvalResultNote(job), questionNeedsAttention(job) ? '问题处理：'+job.questions.filter(q=>['expired','delivery_unknown','response_unknown','unsupported'].includes(q.status)).map(q=>questionLabels[q.status]).join('、')+'；未代选答案。' : ''].filter(Boolean).join('\n');
     return { status: run.stopRequested ? 'interrupted' : 'completed', text: [prepared.text, notes].filter(Boolean).join('\n\n') || '附件已准备。' };
   } catch (error) {
     if (run.stopRequested) return { status: 'interrupted', text: '本轮任务已停止。' };
@@ -409,6 +420,7 @@ async function execute(job) {
     // follow-ups can then safely join the normal queue without overtaking it.
     await run.followUps;
     clearTimeout(run.timer);
+    await run.questions?.close(run.stopRequested ? 'stopped' : 'finished');
     await run.approvals?.close(run.stopRequested ? 'stopped' : 'finished');
     current = null;
   }
@@ -428,6 +440,7 @@ async function supplement(run, job) {
     await persist();
     if (job.inputErrors.length && !job.text.trim() && !job.attachments.length) return finish('rejected', '未能读取这条补充的附件，请核对后重新发送。');
     const voiceText = !job.text.trim() && job.media?.length === 1 ? job.attachments.find(item => item.kind === 'voice')?.transcript : null;
+    if (voiceText && (naturalControl(voiceText) || /^\/(?:model|effort|reasoning|dir|search|preview|rename|answer|use|new)(?:\s|$)/u.test(voiceText))) { job.localOperation=true;return finish('local','识别到会话控制，请核对后单独发送文字：'+(naturalControl(voiceText)||voiceText)); }
     if (voiceText && isCompactCommand(voiceText)) { job.localOperation = true; return finish('local', '压缩会话请单独发送文字 /compact 或“压缩当前会话”。'); }
     if (voiceText && isQuotaCommand(voiceText.trim())) { job.localOperation = true; return finish('local', await queryQuota()); }
     const operation = voiceText ? parseMemoryCommand(voiceText) : null;
@@ -517,8 +530,16 @@ async function queryQuota() {
   try { return formatQuota(await (await ensureApp()).request('account/rateLimits/read', {})); }
   catch { return '本次额度查询失败，未获取实时数据。请检查 Codex 登录和连接后，再发送 /quota；不会用历史余额代替。'; }
 }
+const chatControls = new ChatControls({state:()=>state,settings:()=>settings,key:()=>accountKey(account),owned:ownedState,workspace:conversationWorkspace,codex:ensureApp,
+  save:body=>action(body.workspace!==undefined?'switchWorkspace':'save',body),run:(text,job)=>controlMessage({...job,text})});
 async function controlMessage(job) {
-  const text = job.text.trim();
+  const original = job.text.trim();
+  const text = naturalControl(original) || original;
+  const answer = text.match(/^\/answer\s+(\d{6})\s+([\s\S]+)$/u);
+  if(answer)return current?.questions ? current.questions.answer(answer[1],answer[2].trim()) : '回答编号无效或已过期。';
+  if(current?.questions?.matches(text))return current.questions.answer(null,text);
+  const controlled = await chatControls.handle(text,job);
+  if(controlled !== null)return controlled;
   if (isQuotaCommand(text) && !job.media?.length) {
     return queryQuota();
   }
@@ -531,7 +552,7 @@ async function controlMessage(job) {
     job.operation = 'compact'; job.targetThreadId = state.thread; job.compaction = {phase:'prepared'};
     return null;
   }
-  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/quota 查询当前 Codex 额度\n/tasks [页码] 查看最近任务编号\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/collect 开始暂存材料\n/analyze [问题] 整批提交独立任务\n/discard 清空并结束收集\n/memory 查看记忆命令\n/stop 停止当前任务\n/compact 压缩当前会话，保留会话继续聊\n/new 开始新会话\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
+  if (text === '/help') return '直接发送文字、图片、语音、视频或文件即可派任务。\n/status [编号] 查看连接或单任务\n/quota 查询当前 Codex 额度\n/tasks [页码] 查看最近任务编号\n/result 编号 取回结果\n/result 编号 attachments [附件编号] 明确重发附件\n/collect 开始暂存材料\n/analyze [问题] 整批提交独立任务\n/discard 清空并结束收集\n/memory 查看记忆命令\n/stop 停止当前任务\n/compact 压缩当前会话，保留会话继续聊\n/new 开始新会话\n/model 选择独立模型\n/effort 设置推理强度\n/dir 选择已登记工作区\n/search 关键词 搜索会话\n/preview [序号] 预览会话\n/rename [序号] 新名称\n/answer 问题码 回答\n/list [页码] 查看会话\n/use 序号或会话ID 切换\n/history 同 /list\n/approve 验证码 批准权限\n/reject 验证码 拒绝权限';
   const memoryCommand = parseMemoryCommand(text);
   if (memoryCommand) return memoryAction(memoryCommand, job);
   if (text === '/collect') {
@@ -573,7 +594,7 @@ async function controlMessage(job) {
     }
     return `${task.taskId} · ${taskSummary(task)}\n${task.result}\n` + (task.outputs || []).map((output,index) => `附件 ${index + 1} ${output.name || output.kind}：${available[index]}；原状态 ${output.delivery}`).join('\n') + (available.length ? `\n重发附件：/result ${task.taskId} attachments [编号]` : '');
   }
-  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model}\n权限 ${permissionSummary(permissionsStatus().actual || permissionSelection(settings))}${permissionsStatus().status !== 'applied' ? '（' + ({pending:'下轮生效',saved:'新会话创建时核对',unverified:'尚未核对',applying:'应用中',error:'应用未成功'})[permissionsStatus().status] + '）' : ''}\n消息处理 ${settings.messageMode === 'steer' ? '运行中补充' : '逐条处理'}\n正在执行 ${current ? '是' : '否'}\n上下文压缩 ${current?.compacting ? '进行中' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n${state.collection ? `暂存 ${state.collection.messages.length}/${maxCollectedMessages} 条，发 /analyze 提交或 /discard 清空\n` : ''}时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}\n任务编号与列表：/tasks`;
+  if (text === '/status' || text === '/ping') return `微信已连接\n当前会话 ${state.history.find(entry => entry.id === state.thread)?.title || '新会话（待首次任务）'}\n模型 ${settings.model} · ${settings.effort}\n工作目录 ${conversationWorkspace()}\n权限 ${permissionSummary(permissionsStatus().actual || permissionSelection(settings))}${permissionsStatus().status !== 'applied' ? '（' + ({pending:'下轮生效',saved:'新会话创建时核对',unverified:'尚未核对',applying:'应用中',error:'应用未成功'})[permissionsStatus().status] + '）' : ''}\n消息处理 ${settings.messageMode === 'steer' ? '运行中补充' : '逐条处理'}\n正在执行 ${current ? '是' : '否'}\n等待回答 ${current?.questions?.busy ? '是' : '否'}\n上下文压缩 ${current?.compacting ? '进行中' : '否'}\n回传结果 ${delivery.busy() ? '是' : '否'}\n排队 ${state.inbox.filter(x => x.status === 'pending').length}\n${state.collection ? `暂存 ${state.collection.messages.length}/${maxCollectedMessages} 条，发 /analyze 提交或 /discard 清空\n` : ''}时限 ${settings.timeoutMinutes || '不限'}${settings.timeoutMinutes ? ' 分钟' : ''}\n任务编号与列表：/tasks`;
   if (text === '/stop') return current ? interrupt() : delivery.busy() ? '当前没有执行中的任务，已生成的结果仍按顺序回传。' : '当前没有执行中的任务。';
   if (text === '/new') {
     await memoryWorker.cancel();
@@ -606,7 +627,7 @@ async function controlMessage(job) {
     if (!candidates.length && selector.length >= 6) candidates = ownedState().history.filter(entry => entry.id.startsWith(selector));
     if (candidates.length !== 1) return candidates.length ? 'ID 前缀匹配多个会话，请使用完整 ID。' : '未找到该会话，请发送 /list 后重新选择。';
     const target = candidates[0];
-    if (target.id === state.thread) return `已在当前会话：${target.title}`;
+    if (target.id === state.thread) return `已在当前会话：${conversationPreview(ownedState(),target.id)}`;
     const workspace = target.workspace || settings.workspace;
     try { await validateSettings({ ...settings, workspace }); }
     catch { return '该会话的工作目录不可用，请恢复目录后再切换。'; }
@@ -615,7 +636,7 @@ async function controlMessage(job) {
     // Keep the old selection if resume fails (deleted thread or another active writer).
     await configuredThread(codex, { ...settings, workspace }, target.id);
     loadedThread = target.id; state.thread = target.id; delete state.collection;
-    return `已切换到：${target.title}\n工作目录 ${workspace}\n后续消息将继续此会话。`;
+    return `已切换到：${conversationPreview(ownedState(),target.id)}\n后续消息将继续此会话。`;
   }
   const match = text.match(/^\/(approve|reject)\s+(\d{6})$/);
   if (match) {
@@ -643,6 +664,7 @@ async function receive(raw) {
     const command = parseMemoryCommand(job.text);
     if (command?.action === 'restore' && job.media?.length === 1 && job.media[0].type === 4) job.memoryOperation = command;
     else if (command) result = '记忆操作请单独发送文字；仅 /memory restore 可同时附一份 JSON 备份。';
+    else if (naturalControl(job.text) || /^[MWC]\d+$/u.test(job.text.trim())) result = '控制操作请单独发送文字，不要附带图片或文件。';
     else if (isCompactCommand(job.text)) result = '压缩指令请单独发送文字，不要附带文件或图片。';
     else if (/^\/[a-z]+(?:\s|$)/i.test(job.text.trim())) result = '控制指令请单独发送文字；材料请先发送，再用 /analyze 提交。';
   }
@@ -760,7 +782,7 @@ async function login() {
 }
 function publicStatus(includeRecords = true) {
   return { connected, bound: Boolean(account), account: account ? { userId: account.owner, botId: account.bot } : null, lastError, login: session ? { active: session.active, status: session.status, image: session.image } : null,
-    bindingKey: accountKey(account), version: '0.12.0', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), permissions: permissionsStatus(), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approvals?.busy) } : null,
+    bindingKey: accountKey(account), version: '0.13.0', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), permissions: permissionsStatus(), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approvals?.busy), question:Boolean(current.questions?.busy) } : null,
     collection: state.collection ? { messages: state.collection.messages.length, attachments: state.collection.messages.reduce((sum, source) => sum + source.media.length, 0) } : null,
     outboxPending: state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length, ...(includeRecords ? {tasks: ownedState().inbox.slice(-30).reverse().map(({ taskId, parentTaskId, supplementStatus, supplementReceipt, text, status, stage, receipt, delivery, result, memoryUsed, memoryError, createdAt, startedAt, finishedAt, deliveredAt, attachments, outputs }) => ({ attachments: (attachments || []).map(({kind, name}) => ({kind, name})), outputs: (outputs || []).map(({kind, name, delivery}) => ({kind, name, delivery})), taskId, parentTaskId, supplementStatus, supplementReceipt, stage, memoryUsed, memoryError, title: (text || '微信媒体任务').slice(0, 120), status, receipt, delivery, result, createdAt, startedAt, finishedAt, deliveredAt })), history: ownedState().history } : {}) };
 }
@@ -774,7 +796,7 @@ function taskTitle(job) {
   return ((kind ? kind+'任务' : '微信媒体任务') + (names.length ? ' · '+names.join('、') : '')).slice(0,120);
 }
 function taskNeedsAttention(job) {
-  return approvalNeedsAttention(job) || job.status === 'failed' || job.stage === 'approval' || ['unknown','partial','failed'].includes(job.delivery) || ['unknown','rejected'].includes(job.supplementStatus) || (job.receipt === 'unknown' && job.delivery !== 'sent');
+  return questionNeedsAttention(job) || approvalNeedsAttention(job) || job.status === 'failed' || ['approval','question'].includes(job.stage) || ['unknown','partial','failed'].includes(job.delivery) || ['unknown','rejected'].includes(job.supplementStatus) || (job.receipt === 'unknown' && job.delivery !== 'sent');
 }
 function taskIsActive(job) { return ['pending','running'].includes(job.status) || (job.status === 'supplement' && ['pending','preparing','sending'].includes(job.supplementStatus)); }
 function taskList(body) {
@@ -787,7 +809,7 @@ function taskList(body) {
   const pages = Math.max(1, Math.ceil(matches.length / 20)); const selectedPage = Math.min(page, pages);
   return { connected, current: current ? {taskId:current.job.taskId,title:taskTitle(current.job)} : null, total:tasks.length, matched:matches.length, page:selectedPage, pages,
     counts:{all:tasks.length,active:tasks.filter(taskIsActive).length,attention:tasks.filter(taskNeedsAttention).length,finished:tasks.filter(job => !taskIsActive(job)).length},
-    tasks:matches.slice((selectedPage-1)*20,selectedPage*20).map(job => ({taskId:job.taskId,title:taskTitle(job),state:taskState(job),active:taskIsActive(job),attention:taskNeedsAttention(job),createdAt:job.createdAt,startedAt:job.startedAt,finishedAt:job.finishedAt,delivery:job.delivery,progressStamp:job.progress ? job.progress.status+':'+job.progress.updatedAt : '',approvalStamp:(job.approvals||[]).map(item=>item.status+':'+(item.finishedAt||item.expiresAt||item.createdAt)).join('|')})) };
+    tasks:matches.slice((selectedPage-1)*20,selectedPage*20).map(job => ({taskId:job.taskId,title:taskTitle(job),state:taskState(job),active:taskIsActive(job),attention:taskNeedsAttention(job),createdAt:job.createdAt,startedAt:job.startedAt,finishedAt:job.finishedAt,delivery:job.delivery,progressStamp:job.progress ? job.progress.status+':'+job.progress.updatedAt : '',questionStamp:(job.questions||[]).map(q=>q.code+':'+q.status+':'+q.answered).join('|'),approvalStamp:(job.approvals||[]).map(item=>item.status+':'+(item.finishedAt||item.expiresAt||item.createdAt)).join('|')})) };
 }
 async function taskDetail(id) {
   if (typeof id !== 'string' || !/^T[A-F0-9]{8,64}$/i.test(id)) throw new Error('任务编号无效');
@@ -797,7 +819,7 @@ async function taskDetail(id) {
   const outputs = await Promise.all((task.outputs || []).map(async output => ({name:output.name || output.kind,delivery:output.delivery,availability:await attachmentState(output)})));
   if (ownerKey !== accountKey(account)) throw new Error('绑定账号已切换，请刷新任务记录');
   return { taskId:task.taskId,title:taskTitle(task),state:taskState(task),summary:taskSummary(task)+(task.stickerError?'\n表情提示：'+task.stickerError:''),result:task.result || '',parentTaskId:task.parentTaskId,memoryIds:(task.memoryUsed || []).map(entry=>entry.id),
-    progress: task.progress ? { ...task.progress } : null, outputs, approvals: (task.approvals || []).map(item => ({ ...item, label: approvalLabels[item.status] || '审批状态未知' })) };
+    questions:(task.questions||[]).map(q=>({...q,label:questionLabels[q.status]||q.status})), progress: task.progress ? { ...task.progress } : null, outputs, approvals: (task.approvals || []).map(item => ({ ...item, label: approvalLabels[item.status] || '审批状态未知' })) };
 }
 async function action(name, body) {
   if (name === 'status') return publicStatus();
@@ -805,6 +827,7 @@ async function action(name, body) {
   if (name === 'tasks') return taskList(body);
   if (name === 'task') return taskDetail(body.id);
   if (name === 'history') return listHistory(ownedState(), current?.threadId);
+  if (name === 'models') return {models:await modelCatalog(await ensureApp())};
   if (name === 'memoryList' || name === 'memoryExport') {
     const document = await memory.read(accountKey(account));
     if (name === 'memoryExport') return { text: exportMemory(document, body.format), format: body.format || 'json' };
@@ -831,6 +854,15 @@ async function action(name, body) {
   if (name === 'login') { await login(); return publicStatus(); }
   if (name === 'pin') { if (!session?.active || !session.status.includes('need_verifycode') || !/^\d{4,12}$/.test(body.pin)) throw new Error('请输入手机显示的数字验证码'); session.pin = body.pin; return { ok: true }; }
   if (name === 'cancelLogin') { session?.controller.abort(); if (session) { session.active = false; session.image = null; session.status = 'cancelled'; } return { ok: true }; }
+  if (name === 'switchWorkspace') {
+    if(busy(true))throw new Error('请等待执行、排队和结果回传结束后切换工作区。');
+    if(state.collection?.messages.length)throw new Error('请先提交或清空暂存材料，再切换工作区。');
+    await memoryWorker.cancel();
+    const next=await validateSettings({...settings,workspace:body.workspace});
+    await save('settings',next);
+    const previous=app;app=null;loadedThread=null;appliedPermissions=null;permissionError='';
+    await previous?.close();settings=next;state.thread=null;delete state.collection;await persist();memoryWorker.kick();return publicStatus();
+  }
   if (name === 'save') {
     const next = await validateSettings({ ...settings, ...body });
     const otherChanges = Object.keys(defaults).some(key => !['sandbox', 'approvalsReviewer'].includes(key) && JSON.stringify(settings[key]) !== JSON.stringify(next[key]));
@@ -854,7 +886,7 @@ async function action(name, body) {
     polling?.abort(); connected = false;
     await rm(home + '/account.json', { force: true }); account = null;
     state.outbox = []; state.memoryJobs = []; state.accountKey = null; delete state.memoryConfirmation; delete state.collection;
-    state.cursor = ''; state.thread = null; state.inbox = []; state.seen = []; delete state.replyContext; delete state.sessionChoices; await persist();
+    state.cursor = ''; state.thread = null; state.inbox = []; state.seen = []; delete state.replyContext; delete state.sessionChoices; delete state.chatChoices; await persist();
     const previous = app; app = null; loadedThread = null; appliedPermissions = null; permissionError = ''; await previous?.close(); return publicStatus();
   }
   throw new Error('不支持的操作');
@@ -873,7 +905,7 @@ const server = createServer(async (request, response) => {
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
     const name = request.url.slice(1);
     let result;
-    if (['status','settingsStatus','tasks','task','history'].includes(name) || name === 'stop' || name === 'pin') result = await action(name, body);
+    if (['status','settingsStatus','tasks','task','history','models'].includes(name) || name === 'stop' || name === 'pin') result = await action(name, body);
     else result = await mutate(() => action(name, body));
     response.writeHead(200, { 'Content-Type': 'application/json' }); response.end(JSON.stringify(result));
   } catch (error) { response.writeHead(400, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ error: /^[\p{Script=Han}]/u.test(error.message) ? error.message : '操作失败' })); }
