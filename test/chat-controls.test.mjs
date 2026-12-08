@@ -58,7 +58,7 @@ test('questions reach the owner, choices and custom answers return in one native
  await f.until(async()=> (await f.sent()).some(m=>m.item_list[0].text_item?.text.includes('/answer')));
  const code=(await f.sent()).map(m=>m.item_list[0].text_item?.text||'').find(s=>s.includes('/answer')).match(/\/answer (\d{6})/)[1];
  await f.push('1',{sender:'stranger'});await f.until(s=>s.diagnostics.ignored>0);
- await f.command('1',/继续回答下一题/);const second=(await f.disk()).inbox[0].questions[0].code;await f.command('/answer '+code+' 1',/过期/);await f.command('回答 '+second+' 保持兼容',/回答已提交/);
+ await f.command('1',/继续回答下一题/);await f.until(async()=> (await f.sent()).filter(m=>m.item_list[0].text_item?.text.startsWith('请回答')).length===2);const second=(await f.sent()).filter(m=>m.item_list[0].text_item?.text.startsWith('请回答')).at(-1).item_list[0].text_item.text.match(/\/answer (\d{6})/)[1];await f.command('/answer '+code+' 1',/过期/);await f.command('回答 '+second+' 保持兼容',/回答已提交/);
  await f.until(done);const responses=(await f.calls()).filter(c=>c.id===950&&!c.method);assert.equal(responses.length,1);
  assert.deepEqual(responses[0].result.answers,{strategy:{answers:['最小调整']},detail:{answers:['保持兼容']}});
  assert.equal((await turns(f)).length,1);assert.equal((await f.calls()).filter(c=>c.method==='turn/steer').length,0);
@@ -67,7 +67,7 @@ test('questions reach the owner, choices and custom answers return in one native
 });
 
 test('restart never replays a pending question or reruns its task',{timeout:15000},async t=>{
- const f=await fixture(t);await f.push('question-task');await f.until(s=>s.current?.question);await f.restart();await f.command('/status',/等待回答 否/);assert.equal((await turns(f)).length,1);assert.equal((await f.disk()).inbox[0].questions[0].status,'stopped');
+ const f=await fixture(t);await f.push('question-task');await f.until(async s=>s.current?.question&&(await f.sent()).some(m=>m.item_list[0].text_item?.text.startsWith('请回答')));await f.restart();await f.command('/status',/等待回答 否/);assert.equal((await turns(f)).length,1);assert.equal((await f.disk()).inbox[0].questions[0].status,'stopped');
 });
 
 test('unknown question delivery cancels with no selected answer and never retries',{timeout:15000},async t=>{

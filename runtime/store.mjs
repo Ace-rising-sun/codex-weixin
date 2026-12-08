@@ -5,6 +5,7 @@ import { dataHome, isWindows, socketFor } from './platform.mjs';
 import { defaultReceipt } from './persona.mjs';
 import { memoryDirectory } from './memory.mjs';
 import { join, isAbsolute } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 export const home = dataHome;
 export const socket = socketFor(home);
 export { isWindows };
@@ -17,7 +18,18 @@ export async function save(name, value) {
   const file = join(home, name + '.json');
   const temporary = file + '.tmp';
   await writeFile(temporary, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-  await rename(temporary, file);
+  await replaceFile(temporary, file);
+}
+// Windows readers and antivirus scanners can briefly hold the destination.
+// Retrying a failed local atomic rename does not repeat a remote side effect.
+export async function replaceFile(temporary, file, renameFile = rename) {
+  for (let attempt = 0; ; attempt++) {
+    try { await renameFile(temporary, file); return; }
+    catch (error) {
+      if (!['EPERM','EBUSY','EACCES'].includes(error.code) || attempt >= 5) throw error;
+      await delay(25 * 2 ** attempt);
+    }
+  }
 }
 export const defaults = { workspace: homedir(), workspaces: [], model: 'gpt-6.2-sol', effort: 'high', roleName: '', emojiEnabled: false, stickersEnabled: false, receiptTemplate: defaultReceipt, persona: '表达自然，先回答结果。清楚说明实际完成的工作与待确认事项。', timeoutMinutes: 0, messageMode: 'immediate', sandbox: 'read-only', approvalsReviewer: 'user', maxMediaMb: 20, memoryDirectory: join(home, 'memory'), memoryCapacity: 100, autoMemory: false };
 export async function validateSettings(value) {
