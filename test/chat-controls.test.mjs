@@ -44,7 +44,7 @@ test('registered workspaces switch to fresh contexts and search, rename, preview
  await f.command('找上次讨论记忆机制的会话',/C1.*参数同步讨论/);await f.command('C1',/已切换到.*参数同步讨论/);
  const after=await f.status();assert.equal(after.activeThread,original.activeThread);assert.equal(after.currentWorkspace,f.home);
  await f.command('查看当前会话',/最近回复.*first answer/);assert.equal((await turns(f)).length,2);
- await f.command('/dir '+f.home,/已切换工作目录/);assert.equal((await f.status()).activeThread,null,'explicit directory selection must reset a resumed thread even when it matches the configured default');
+ await f.command('/dir '+f.home,/已切换工作目录/);assert.equal((await f.status()).activeThread,original.activeThread,'selecting the current workspace retains its selected conversation');
  await f.command('/dir unknown-project',/未登记/);
 });
 

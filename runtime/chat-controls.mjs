@@ -89,14 +89,17 @@ export class ChatControls {
     }
     if(kind==='dir'){
       const paths=[...new Set([settings.workspace,...(settings.workspaces||[]),...this.owned().history.map(x=>x.workspace)].filter(Boolean))];
-      if(!arg){this.remember('dir',paths);return `当前工作目录：${this.workspace()}\n`+paths.map((p,i)=>`W${i+1}. ${p}`).join('\n')+'\n回复 W编号，或 /dir 目录名称。新目录请在插件设置登记。';}
-      const selector=/^\d+$/u.test(arg)?this.choice('dir',arg):arg;
+      if(!arg){this.remember('dir',paths);return `当前工作目录：${this.workspace()}\n`+paths.map((p,i)=>`W${i+1}. ${p}`).join('\n')+'\n回复 W编号恢复该工作区上次会话；无历史时新建。/dir 目录 --new 可明确新建。新目录请在插件设置登记。';}
+      const startNew=/(?:^|\s)--new$/u.test(arg);
+      const selection=startNew?arg.replace(/(?:^|\s)--new$/u,'').trim()||this.workspace():arg;
+      const selector=/^\d+$/u.test(selection)?this.choice('dir',selection):selection;
       const matches=paths.filter(p=>p===selector || (!isAbsolute(selector||'') && p.replace(/\\/gu,'/').split('/').at(-1)===selector));
       if(matches.length!==1)return matches.length?'目录名称不唯一，请发送 /dir 后按 W编号选择。':'目录未登记或编号已过期，请在插件设置添加工作区后重试。';
       const workspace=await realpath(matches[0]).catch(()=>null);
       if(!workspace)return '该工作目录已不存在，请在插件设置更新。';
-      await this.save({workspace});delete this.state().chatChoices;
-      return `已切换工作目录：${workspace}\n下一条任务使用新会话；原会话和助手记忆保留。`;
+      const saved=await this.save({workspace,startNew});delete this.state().chatChoices;
+      const thread=saved.activeThread?saved.history.find(h=>h.id===saved.activeThread):null;
+      return `已切换工作目录：${workspace}\n${thread?'已恢复会话：'+thread.title+'；后续消息继续原上下文。':'下一条任务使用新会话；原会话和助手记忆保留。'}`;
     }
     const owned=this.owned();
     if(kind==='search' || kind==='resume-query'){

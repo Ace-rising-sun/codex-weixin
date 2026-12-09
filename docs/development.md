@@ -114,3 +114,9 @@ MCP App 不依赖 window.prompt/confirm/alert。破坏性操作通过 app-view �
 `naturalControl` 仅识别本人单独文字的完整表达，和 slash 指令进入同一 `controlMessage`。`ChatControls` 通过既有 save/switchWorkspace 接入串行控制入口；模型读取为原生 model/list 分页，目录限于设置和当前账号已有历史。M/W/C 选择快照存入 state.chatChoices，绑定账号/配置摘要、10 分钟有效期；不能由模型输出或附件执行。
 
 `QuestionQueue` 与审批队列分离，按原生请求串行、组内逐题。问题码逐题更换，答案仅保存在活跃请求内，全部回答后写入 submitting 并一次提交 ToolRequestUserInputResponse。过期、撤回、停止、格式/敏感输入不支持及问题投递未知均不代答；服务器已撤回的请求不再写回。任务记录只保留问题摘要、数量与状态。进程重启清理待回答状态，submitting 记为 response_unknown；任何状态均不重新执行任务。typing 在等待问题时暂停；普通任务排队、权限核对、持久结果和回传队列保持既有边界。
+
+### 工作区会话选择
+
+`workspace-sessions.mjs` 使用真实目录的 workspaceKey 作为私有 state.workspaceSessions 的键，值为当前绑定账号的 thread ID 或 null。null 是明确的新上下文标记，不能回退到旧历史。state.activeWorkspace 与 state.thread、关联一起原子保存，使 `/new` 或设置/状态文件切换边界仍使用已持久化的当前目录。换绑/退出清除当前选择，历史仍按账号过滤。
+
+原生恢复及权限核对成功后才提交本机设置与选择；失败关闭候选 app-server 并保留原选择。状态提交失败时恢复内存选择及旧设置，原子状态文件保留旧版本；旧状态即使配合较新的默认目录，也以 activeWorkspace 为准。没有关联时从本人历史按当前选择、最近选择/活动迁移，已关联但不可用时拒绝隐式创建。线程创建、手动选择与 `/new` 更新关联；记住的会话在既有 200 条历史上限内优先保留。

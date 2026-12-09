@@ -163,7 +163,7 @@ test('session list pagination, stable numbers, switching, busy guards and new co
 test('failed switches keep the old selection and malformed commands do not become model tasks', { timeout: 10000 }, async t => {
   const state = { cursor: '', inbox: [], seen: [], thread: 'active-thread', history: [{ id: 'active-thread', title: 'active' }, { id: 'dead-thread', title: 'busy' }, { id: 'missing-directory', title: 'missing', workspace: join(tmpdir(), 'wx-no-such-directory') }] };
   const f = await fixture(t, { state });
-  await f.command('/use dead-thread', /桌面端占用/);
+  await f.command('/use dead-thread', /目标会话.*占用/);
   assert.equal((await f.status()).activeThread, 'active-thread');
   await f.command('/use missing-directory', /工作目录不可用/);
   await f.command('/use', /用法/);

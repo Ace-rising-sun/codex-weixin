@@ -4,6 +4,7 @@ import { randomInt, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import QRCode from 'qrcode';
 import { listHistory } from './history.mjs';
+import { workspaceIdentity, rememberedSession, selectWorkspaceSession, retainWorkspaceHistory } from './workspace-sessions.mjs';
 import { prepareInput, prepareTaskInput, prepareOutput, newMediaDirectory, deliveryInstructions } from './media-flow.mjs';
 import { disposeAudio } from './audio-video.mjs';
 import { Codex } from './codex.mjs';
@@ -103,7 +104,7 @@ function mutate(action) {
 }
 function ownedState() { const key = accountKey(account); return { ...state, history: state.history.filter(entry => entry.accountKey === key), inbox: state.inbox.filter(job => job.accountKey === key) }; }
 const delivery = new Outbox({ state: () => state, client: () => client, key: () => accountKey(account), context: job => state.replyContext || job.context, persist, receipt: id => receipts.get(id), onError: message => { lastError = message; log(message); } });
-function currentScope() { return workspaceKey(current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace); }
+function currentScope() { return workspaceKey(current?.settings.workspace || conversationWorkspace()); }
 const memoryWorker = new MemoryWorker({ state: () => state, persist, store: memory, settings: () => settings, accountKey: () => accountKey(account), foreground: () => busy(true) || closing || mutating, executable: () => process.env.CODEX_WEIXIN_CODEX, connection: async () => { const response = await (await ensureApp()).request('config/read', {includeLayers:false}, 2000); if(!response.config)throw new Error('无法读取 Codex 连接配置');return response.config; } });
 function learningSource(job) {
   if (job.batch || job.localOperation || job.memoryOperation || job.operation === 'compact') return null;
@@ -237,15 +238,15 @@ async function interrupt(reason = '已请求停止当前任务。') {
   if (run.turnId && !run.settled) await run.codex.request('turn/interrupt', { threadId: run.threadId, turnId: run.turnId });
   return reason;
 }
-async function ensureApp() {
+async function ensureApp(directory = conversationWorkspace()) {
   if (!app) {
-    const instance = new Codex({ executable: process.env.CODEX_WEIXIN_CODEX, directory: settings.workspace, onEvent(event) { if (app === instance) events(event); }, onExit() { if (app === instance) { complete('failed'); app = null; loadedThread = null; appliedPermissions = null; } } });
+    const instance = new Codex({ executable: process.env.CODEX_WEIXIN_CODEX, directory, onEvent(event) { if (app === instance) events(event); }, onExit() { if (app === instance) { complete('failed'); app = null; loadedThread = null; appliedPermissions = null; } } });
     app = instance;
   }
   await app.ready;
   return app;
 }
-function conversationWorkspace() { return state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace; }
+function conversationWorkspace() { return ownedState().history.find(entry => entry.id === state.thread)?.workspace || state.activeWorkspace || settings.workspace; }
 function permissionsStatus() {
   const desired = permissionSelection(settings);
   const actual = current?.permissions || (appliedPermissions?.threadId === state.thread ? appliedPermissions : null);
@@ -279,6 +280,53 @@ async function applyPermissionsIfIdle() {
     finally { permissionApplying = null; }
   })();
   return permissionApplying;
+}
+async function switchWorkspaceSelection(next, {startNew = false, target, saveSettings = true} = {}) {
+  if (permissionApplying) await permissionApplying;
+  if (busy(true)) throw Object.assign(new Error('请等待执行、排队和结果回传结束后切换工作区。'), {controlFailure:true});
+  if (state.collection?.messages.length) throw Object.assign(new Error('请先提交或清空暂存材料，再切换工作区。'), {controlFailure:true});
+  await memoryWorker.cancel();
+  const key = accountKey(account), previousSettings = settings, previousDirectory = memory.directory;
+  const before = {thread:state.thread,activeWorkspace:state.activeWorkspace,workspaceSessions:state.workspaceSessions,history:state.history,collection:state.collection};
+  const destination = startNew ? {identity:await workspaceIdentity(next.workspace),thread:null} : target
+    ? {identity:await workspaceIdentity(next.workspace),thread:target}
+    : await rememberedSession(state,key,next.workspace,settings.workspace);
+  const entry = destination.thread;
+  if (entry && (entry.accountKey !== key || await workspaceIdentity(entry.workspace || next.workspace) !== destination.identity)) throw Object.assign(new Error('会话不属于当前账号或工作区，未切换。'),{controlFailure:true});
+  const workspace = entry?.workspace || next.workspace;
+  let sourceIdentity = null;
+  try { sourceIdentity = await workspaceIdentity(conversationWorkspace()); } catch { /* An unavailable source directory must not prevent leaving it. */ }
+  const detach = async()=>{const previous=app;app=null;loadedThread=null;appliedPermissions=null;permissionError='';await previous?.close();};
+  let settingsSaved = false, selectionChanged = false, stateSubmitting = false, recoveryFailed = false, savingSettings = false;
+  try {
+    if (!entry || entry.id !== state.thread || sourceIdentity !== destination.identity) await detach();
+    if (entry) {
+      const codex = await ensureApp(workspace);
+      const {response} = await configuredThread(codex,{...next,workspace},entry.id,{refreshSettings:true});
+      if (response.thread.id !== entry.id) throw new Error('Codex 恢复了不同的会话');
+    }
+    if (saveSettings && next.memoryDirectory !== settings.memoryDirectory) await memory.migrate(next.memoryDirectory);
+    if (saveSettings) { savingSettings=true;await save('settings',next);settingsSaved=true; }
+    state.history = state.history.map(item=>({...item})); selectionChanged=true;
+    if (sourceIdentity && (before.thread || Object.hasOwn(state.workspaceSessions || {},sourceIdentity))) selectWorkspaceSession(state,sourceIdentity,before.thread);
+    selectWorkspaceSession(state,destination.identity,entry?.id || null);
+    state.thread=entry?.id || null;state.activeWorkspace=workspace;delete state.collection;
+    stateSubmitting=true;await persist();
+  } catch(error) {
+    if(selectionChanged) {for(const [name,value] of Object.entries(before)){if(value===undefined)delete state[name];else state[name]=value;}}
+    if(settingsSaved) {
+      try {await save('settings',previousSettings);}
+      catch {recoveryFailed=true;}
+    }
+    memory.directory=previousDirectory;
+    await detach();
+    if(stateSubmitting||recoveryFailed){connected=false;lastError=recoveryFailed?'工作区设置恢复未完成，消息接收已暂停；请重启后台并核对本机配置。':'工作区选择未能保存，原会话已保留，消息接收已暂停；请重启后台。';log(lastError);polling?.abort();}
+    const recovery=recoveryFailed?'设置恢复未完成，请重启后台并核对本机配置。':stateSubmitting?'原会话保留，消息接收已暂停；请重启后台后重试。':'原会话保留；可恢复目标会话后重试，或发送 /dir 目录 --new 明确新建。';
+    const reason=stateSubmitting?'本机状态保存失败':savingSettings?'本机设置保存失败':error.writerBusy?'目标会话正被其他客户端占用':safeError(error);
+    throw Object.assign(new Error('工作区切换未完成：'+reason+'。'+recovery),{controlFailure:true});
+  }
+  if(saveSettings) {settings=next;memory.directory=next.memoryDirectory;memory.capacity=next.memoryCapacity;}
+  memoryWorker.kick();return publicStatus();
 }
 async function compactConversation(run) {
   const job = run.job;
@@ -319,7 +367,7 @@ async function compactConversation(run) {
 async function execute(job) {
   if (permissionApplying) await permissionApplying;
   const selected = ownedState().history.find(entry => entry.id === state.thread);
-  const snapshot = { ...settings, workspace: selected?.workspace || settings.workspace };
+  const snapshot = { ...settings, workspace: selected?.workspace || conversationWorkspace() };
   const done = Promise.withResolvers();
   const run = { job, client, settings: snapshot, resolve: done.resolve, ready: Promise.withResolvers(), followUps: Promise.resolve(), answers: new Map(), settled: false, controller: new AbortController() };
   run.done = done.promise;
@@ -361,7 +409,9 @@ async function execute(job) {
     if (!state.thread) {
       state.thread = response.thread.id;
       state.history.unshift({ id: state.thread, title: (job.text || '微信媒体任务').slice(0, 80), createdAt: Date.now(), workspace: snapshot.workspace, accountKey: job.accountKey });
-      state.history = state.history.slice(0, 200); loadedThread = state.thread; await persist();
+      state.activeWorkspace=snapshot.workspace;
+      selectWorkspaceSession(state,await workspaceIdentity(snapshot.workspace),state.thread);
+      retainWorkspaceHistory(state);loadedThread=state.thread;await persist();
     }
     run.controller.signal.throwIfAborted();
     job.threadId = state.thread;
@@ -600,7 +650,10 @@ async function controlMessage(job) {
     await memoryWorker.cancel();
     if (state.collection?.messages.length) return '请先用 /analyze 提交暂存材料，或 /discard 清空，再开始新会话。';
     if (busy()) return '请先等待执行和排队任务结束（包含结果回传），再开始新会话。/stop 只停止当前任务。';
+    if(permissionApplying)await permissionApplying;
+    const workspace=conversationWorkspace(),identity=await workspaceIdentity(workspace);
     if (loadedThread && app) { await app.request('thread/unsubscribe', { threadId: loadedThread }); loadedThread = null; }
+    selectWorkspaceSession(state,identity,null);state.activeWorkspace=workspace;
     state.thread = null; appliedPermissions = null; permissionError = ''; delete state.collection; await persist(); return '已开始新会话，下一条任务使用新的上下文。';
   }
   const list = text.match(/^\/(?:list|history)(?:\s+(.*))?$/);
@@ -627,15 +680,11 @@ async function controlMessage(job) {
     if (!candidates.length && selector.length >= 6) candidates = ownedState().history.filter(entry => entry.id.startsWith(selector));
     if (candidates.length !== 1) return candidates.length ? 'ID 前缀匹配多个会话，请使用完整 ID。' : '未找到该会话，请发送 /list 后重新选择。';
     const target = candidates[0];
-    if (target.id === state.thread) return `已在当前会话：${conversationPreview(ownedState(),target.id)}`;
+    if (target.id === state.thread) {selectWorkspaceSession(state,await workspaceIdentity(target.workspace||settings.workspace),target.id);return `已在当前会话：${conversationPreview(ownedState(),target.id)}`;}
     const workspace = target.workspace || settings.workspace;
     try { await validateSettings({ ...settings, workspace }); }
     catch { return '该会话的工作目录不可用，请恢复目录后再切换。'; }
-    const codex = await ensureApp();
-    if (loadedThread) { await codex.request('thread/unsubscribe', { threadId: loadedThread }); loadedThread = null; }
-    // Keep the old selection if resume fails (deleted thread or another active writer).
-    await configuredThread(codex, { ...settings, workspace }, target.id);
-    loadedThread = target.id; state.thread = target.id; delete state.collection;
+    await switchWorkspaceSelection({...settings,workspace},{target,saveSettings:false});
     return `已切换到：${conversationPreview(ownedState(),target.id)}\n后续消息将继续此会话。`;
   }
   const match = text.match(/^\/(approve|reject)\s+(\d{6})$/);
@@ -782,7 +831,7 @@ async function login() {
 }
 function publicStatus(includeRecords = true) {
   return { connected, bound: Boolean(account), account: account ? { userId: account.owner, botId: account.bot } : null, lastError, login: session ? { active: session.active, status: session.status, image: session.image } : null,
-    bindingKey: accountKey(account), version: '0.13.1', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || state.history.find(entry => entry.id === state.thread)?.workspace || settings.workspace, busy: busy(true) || mutating || Boolean(memoryWorker.active), permissions: permissionsStatus(), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approvals?.busy), question:Boolean(current.questions?.busy) } : null,
+    bindingKey: accountKey(account), version: '0.14.0', foregroundBusy: busy(true) || mutating, currentWorkspace: current?.settings.workspace || conversationWorkspace(), busy: busy(true) || mutating || Boolean(memoryWorker.active), permissions: permissionsStatus(), memoryLearning: memoryWorker.publicStatus(), diagnostics: { ...diagnostics }, outgoingMessages: (state.outgoingMessages || []).filter(item => item.accountKey === accountKey(account)).slice(-30), activeThread: state.thread, settings, current: current ? { title: current.job.text.slice(0, 80), startedAt: current.job.startedAt, approval: Boolean(current.approvals?.busy), question:Boolean(current.questions?.busy) } : null,
     collection: state.collection ? { messages: state.collection.messages.length, attachments: state.collection.messages.reduce((sum, source) => sum + source.media.length, 0) } : null,
     outboxPending: state.outbox.filter(entry => ['pending','sending'].includes(entry.status)).length, ...(includeRecords ? {tasks: ownedState().inbox.slice(-30).reverse().map(({ taskId, parentTaskId, supplementStatus, supplementReceipt, text, status, stage, receipt, delivery, result, memoryUsed, memoryError, createdAt, startedAt, finishedAt, deliveredAt, attachments, outputs }) => ({ attachments: (attachments || []).map(({kind, name}) => ({kind, name})), outputs: (outputs || []).map(({kind, name, delivery}) => ({kind, name, delivery})), taskId, parentTaskId, supplementStatus, supplementReceipt, stage, memoryUsed, memoryError, title: (text || '微信媒体任务').slice(0, 120), status, receipt, delivery, result, createdAt, startedAt, finishedAt, deliveredAt })), history: ownedState().history } : {}) };
 }
@@ -855,13 +904,9 @@ async function action(name, body) {
   if (name === 'pin') { if (!session?.active || !session.status.includes('need_verifycode') || !/^\d{4,12}$/.test(body.pin)) throw new Error('请输入手机显示的数字验证码'); session.pin = body.pin; return { ok: true }; }
   if (name === 'cancelLogin') { session?.controller.abort(); if (session) { session.active = false; session.image = null; session.status = 'cancelled'; } return { ok: true }; }
   if (name === 'switchWorkspace') {
-    if(busy(true))throw new Error('请等待执行、排队和结果回传结束后切换工作区。');
-    if(state.collection?.messages.length)throw new Error('请先提交或清空暂存材料，再切换工作区。');
-    await memoryWorker.cancel();
+    if(body.startNew!==undefined && typeof body.startNew!=='boolean')throw new Error('新会话选项无效');
     const next=await validateSettings({...settings,workspace:body.workspace});
-    await save('settings',next);
-    const previous=app;app=null;loadedThread=null;appliedPermissions=null;permissionError='';
-    await previous?.close();settings=next;state.thread=null;delete state.collection;await persist();memoryWorker.kick();return publicStatus();
+    return switchWorkspaceSelection(next,{startNew:body.startNew===true});
   }
   if (name === 'save') {
     const next = await validateSettings({ ...settings, ...body });
@@ -869,11 +914,10 @@ async function action(name, body) {
     if (busy(true) && otherChanges) throw new Error('任务执行中只能保存权限供下轮生效，其他设置请等待任务结束后保存');
     if (otherChanges) await memoryWorker.cancel();
     if (next.workspace !== settings.workspace && state.collection?.messages.length) throw new Error('请先用 /analyze 提交暂存材料，或 /discard 清空，再更换工作目录');
+    if (settings.workspace !== next.workspace) return switchWorkspaceSelection(next);
     if (next.memoryDirectory !== settings.memoryDirectory) await memory.migrate(next.memoryDirectory);
     await save('settings', next);
     memory.directory = next.memoryDirectory; memory.capacity = next.memoryCapacity;
-    if (settings.workspace !== next.workspace) { const previous = app; app = null; loadedThread = null; appliedPermissions = null; await previous?.close(); }
-    if (settings.workspace !== next.workspace) { state.thread = null; delete state.collection; await persist(); }
     settings = next; permissionError = ''; await applyPermissionsIfIdle(); memoryWorker.kick(); return publicStatus();
   }
   if (name === 'stop') return { message: await interrupt() };
@@ -886,7 +930,7 @@ async function action(name, body) {
     polling?.abort(); connected = false;
     await rm(home + '/account.json', { force: true }); account = null;
     state.outbox = []; state.memoryJobs = []; state.accountKey = null; delete state.memoryConfirmation; delete state.collection;
-    state.cursor = ''; state.thread = null; state.inbox = []; state.seen = []; delete state.replyContext; delete state.sessionChoices; delete state.chatChoices; await persist();
+    state.cursor = ''; state.thread = null; state.inbox = []; state.seen = []; delete state.replyContext; delete state.sessionChoices; delete state.chatChoices;delete state.workspaceSessions;delete state.activeWorkspace;await persist();
     const previous = app; app = null; loadedThread = null; appliedPermissions = null; permissionError = ''; await previous?.close(); return publicStatus();
   }
   throw new Error('不支持的操作');
@@ -922,6 +966,7 @@ if (Object.hasOwn(storedSettings, 'voiceDelivery')) {
   const { voiceDelivery, ...remaining } = storedSettings;
   await save('settings', remaining);
 }
+if(state.thread){const entry=ownedState().history.find(h=>h.id===state.thread);if(entry){state.activeWorkspace=entry.workspace||settings.workspace;try{selectWorkspaceSession(state,await workspaceIdentity(state.activeWorkspace),state.thread);}catch{lastError='当前工作区关联未更新，请检查目录和本机状态。';log(lastError);}}}
 await persist();
 if (!isWindows) await rm(socket, { force: true });
 server.listen(socket, async () => { if (!isWindows) await chmod(socket, 0o600); log('微信后台已就绪'); connect(); void applyPermissionsIfIdle(); });
