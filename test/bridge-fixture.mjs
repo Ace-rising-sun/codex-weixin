@@ -78,6 +78,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (message.method === 'thread/resume' && message.params.threadId.startsWith('dead')) {
     send({ id: message.id, error: { code: -32600, message: 'active writer' } }); return;
   }
+  if (message.method === 'thread/resume' && message.params.threadId.startsWith('exit-workspace-')) process.exit(0);
   if(message.method==='thread/compact/start'){
     if(process.env.TEST_COMPACT_REJECT){send({id:message.id,error:{code:-32601,message:'unknown method'}});return;}
     if(process.env.TEST_COMPACT_EXIT)process.exit(0);
@@ -162,6 +163,16 @@ if (process.env.TEST_HOLD_MEMORY) {
   });};
 }
 if(process.env.TEST_EXPRESSION_RANDOM) Math.random=()=>0;
+if(process.env.TEST_FAIL_WORKSPACE_STATE){
+ const fs=await import('node:fs');const {basename}=await import('node:path');const {syncBuiltinESMExports}=await import('node:module');const original=fs.promises.rename;let failed=false;
+ fs.promises.rename=async(source,target)=>{
+  if(!failed&&basename(target)==='state.json'){
+   const data=JSON.parse(await readFile(source,'utf8'));
+   if(basename(data.activeWorkspace||'')==='second-project'){failed=true;throw Object.assign(new Error('fixture state failure'),{code:'EIO'});}
+  }
+  return original(source,target);
+ };syncBuiltinESMExports();
+}
 let polls = 0, receipts = 0;
 globalThis.fetch = async (url, request) => {
   if (url.includes('/c2c/backup')) {
@@ -214,7 +225,7 @@ globalThis.fetch = async (url, request) => {
   let child, logs = '';
   function start() { child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, daemon], {
     env: { ...process.env, CODEX_WEIXIN_HOME: home, CODEX_WEIXIN_CODEX: fake, TEST_INCOMING: incomingFile, TEST_SENT: sentFile, TEST_CALLS: callsFile, TEST_RELEASE: releaseFile,
-      TEST_FAIL_QUESTION_PROMPT:options.failQuestionPrompt?'1':'',TEST_FAIL_MODELS:options.failModels?'1':'',TEST_COMPACT_NOISE:options.compactNoise?'1':'',TEST_COMPACT_REJECT:options.compactReject?'1':'',TEST_COMPACT_EXIT:options.compactExit?'1':'',TEST_COMPACT_HOLD:options.compactHold?'1':'',TEST_COMPACT_NO_START:options.compactNoStart?'1':'',TEST_COMPACT_NO_ITEM:options.compactNoItem?'1':'',TEST_COMPACT_FAIL:options.compactFail?'1':'',TEST_COMPACT_EARLY:options.compactEarly?'1':'',TEST_EXPRESSION_RANDOM:options.expressionRandom?'1':'',TEST_ACTIVITY:activityFile,TEST_HOLD_APPROVAL_FINISH:options.holdApprovalFinish?'1':'',TEST_PROGRESS_EVENTS:options.progressEvents?'1':'',TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
+      TEST_FAIL_WORKSPACE_STATE:options.failWorkspaceState?'1':'',TEST_FAIL_QUESTION_PROMPT:options.failQuestionPrompt?'1':'',TEST_FAIL_MODELS:options.failModels?'1':'',TEST_COMPACT_NOISE:options.compactNoise?'1':'',TEST_COMPACT_REJECT:options.compactReject?'1':'',TEST_COMPACT_EXIT:options.compactExit?'1':'',TEST_COMPACT_HOLD:options.compactHold?'1':'',TEST_COMPACT_NO_START:options.compactNoStart?'1':'',TEST_COMPACT_NO_ITEM:options.compactNoItem?'1':'',TEST_COMPACT_FAIL:options.compactFail?'1':'',TEST_COMPACT_EARLY:options.compactEarly?'1':'',TEST_EXPRESSION_RANDOM:options.expressionRandom?'1':'',TEST_ACTIVITY:activityFile,TEST_HOLD_APPROVAL_FINISH:options.holdApprovalFinish?'1':'',TEST_PROGRESS_EVENTS:options.progressEvents?'1':'',TEST_RETAIN_RESUME:options.retainResume?'1':'',TEST_WRONG_REVIEWER:options.wrongReviewer?'1':'',TEST_FAIL_QUOTA:options.failQuota?'1':'',TEST_FAIL_APPROVAL_PROMPT:options.failApprovalPrompt?'1':'',TEST_AUTO_CANDIDATES: JSON.stringify(options.autoCandidates||[]), TEST_AUTO_HOLD: options.holdAuto ? '1' : '', TEST_AUTO_DELAY: String(options.autoDelay||0), TEST_HOLD_TURN: options.holdTurn ? '1' : '', TEST_FINISH: join(home, 'finish-'), TEST_HOLD_MEMORY: options.holdMemory ? '1' : '', TEST_MODEL_MEMORY_TEXT: options.modelMemoryText || '', TEST_DISTINCT_ANSWERS: options.distinctAnswers ? '1' : '', TEST_HOLD_DOWNLOAD: options.holdDownload ? '1' : '', TEST_ARTIFACT: artifact, TEST_ATTACHMENT: options.attachment ? '1' : '', TEST_HOLD_UPLOAD: options.holdUpload ? '1' : '', TEST_STALE_POLL: options.stalePoll ? '1' : '', TEST_HOLD_RECEIPT: options.holdReceipt ? '1' : '', TEST_FAIL_RESULT: options.failResult ? '1' : '', TEST_HOLD_RESULT: options.holdResult ? '1' : '', TEST_IDLE_TIMEOUT: options.idleTimeout ? '1' : '', TEST_TURN_DELAY: String(options.turnDelay || 150) },
     stdio: ['ignore', 'ignore', 'pipe'],
   });
   child.stderr.on('data', bytes => { logs += bytes; }); }
